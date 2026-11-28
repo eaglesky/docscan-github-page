@@ -1,0 +1,906 @@
+import * as db from './db.js';
+import { detectDocument } from './detect.js';
+
+const $ = (s) => document.querySelector(s);
+const FULL = [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }];
+const MODES = { scan: 'B&W', color: 'Color', original: 'Original' };
+const MODE_LABEL = { scan: 'B&W scan', color: 'Color', original: 'Original' };
+const SETTINGS_KEY = 'docscan.settings';
+const settings = Object.assign(
+  { mode: 'scan', pageSize: 'a4', quality: 0.85, driveClientId: '', autoCapture: false },
+  safeJSON(localStorage.getItem(SETTINGS_KEY)),
+);
+const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+
+const state = { pages: [], docs: [], selecting: false, selected: [], tab: 'pages', view: 'home' };
+const thumbUrls = new Map();
+
+function safeJSON(s) { try { return JSON.parse(s) || {}; } catch { return {}; } }
+let lastId = 0;
+function uid() { const t = Math.max(Date.now(), lastId + 1); lastId = t; return t.toString(36) + Math.random().toString(36).slice(2, 6); }
+let createdSeq = 0;
+function nextCreated() { createdSeq = Math.max(Date.now(), createdSeq + 1); return createdSeq; }
+
+// ---------- UI helpers ----------
+let toastTimer;
+function toast(msg, ms = 2600) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), ms);
+}
+function busy(text) {
+  $('#busyText').textContent = text || '';
+  $('#busy').hidden = !text;
+}
+const newCanvas = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+function toBlob(canvas, type, q) {
+  return new Promise((res, rej) => canvas.toBlob((b) => (b ? res(b) : rej(new Error('Could not encode image (out of memory?)'))), type, q));
+}
+function fmtSize(b) { return b > 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB'; }
+function fmtDate(t) { return new Date(t).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }); }
+function defaultName() {
+  const d = new Date(), p = (v) => String(v).padStart(2, '0');
+  return `Scan ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}.${p(d.getMinutes())}`;
+}
+function fileName(name) { return (name.replace(/[\\/:*?"<>|]+/g, '-').trim() || 'scan') + '.pdf'; }
+
+// ---------- views & history (so the Android/browser back button works) ----------
+function openView(name) { history.pushState({ view: name }, ''); setView(name); }
+function closeView() { if (history.state?.view && history.state.view !== 'home') history.back(); else setView('home'); }
+window.addEventListener('popstate', (e) => setView(e.state?.view || 'home'));
+function setView(name) {
+  const prev = state.view;
+  if (prev === name) return;
+  state.view = name;
+  if (prev === 'camera') stopCamera();
+  if (prev === 'editor') closeEditor();
+  $('#camera').hidden = name !== 'camera';
+  $('#editor').hidden = name !== 'editor';
+  if (name === 'camera') startCamera();
+}
+
+// ---------- image processing pipeline ----------
+let worker, wseq = 0;
+const wpending = new Map();
+function getWorker() {
+  if (worker !== undefined) return worker;
+  try {
+    worker = new Worker('./worker.js', { type: 'module' });
+    worker.onmessage = (e) => {
+      const p = wpending.get(e.data.id);
+      wpending.delete(e.data.id);
+      if (!p) return;
+      e.data.error ? p.reject(new Error(e.data.error)) : p.resolve(e.data);
+    };
+    worker.onerror = () => {
+      worker = null;
+      for (const p of wpending.values()) p.reject(new Error('worker-failed'));
+      wpending.clear();
+    };
+  } catch { worker = null; }
+  return worker;
+}
+async function processPixels(job) {
+  const w = getWorker();
+  if (w) {
+    const copy = job.data.slice(0); // keep a copy in case the worker can't start
+    try {
+      return await new Promise((resolve, reject) => {
+        const id = ++wseq;
+        wpending.set(id, { resolve, reject });
+        w.postMessage({ id, ...job }, [job.data]);
+      });
+    } catch (e) {
+      if (e.message !== 'worker-failed') throw e;
+      job.data = copy;
+    }
+  }
+  const { processImage } = await import('./process.js');
+  return processImage(job);
+}
+
+async function loadImage(blob) {
+  const url = URL.createObjectURL(blob);
+  const img = new Image();
+  img.src = url;
+  try { await img.decode(); } catch { URL.revokeObjectURL(url); throw new Error('Could not read this image.'); }
+  return { img, done: () => URL.revokeObjectURL(url) };
+}
+function drawToData(src, sw, sh, maxSide) {
+  const s = Math.min(1, maxSide / Math.max(sw, sh), Math.sqrt(16e6 / (sw * sh)));
+  const w = Math.max(1, Math.round(sw * s)), h = Math.max(1, Math.round(sh * s));
+  const c = newCanvas(w, h);
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(src, 0, 0, w, h);
+  const d = ctx.getImageData(0, 0, w, h);
+  c.width = c.height = 0;
+  return d;
+}
+function detectOnImage(img) {
+  const d = drawToData(img, img.naturalWidth, img.naturalHeight, 480);
+  return detectDocument(d.data, d.width, d.height)?.quad || null;
+}
+
+// Produce the output JPEG + thumbnail for a page with given settings.
+async function renderOutput(page, img) {
+  const full = drawToData(img, img.naturalWidth, img.naturalHeight, 4096);
+  const quad = page.mode !== 'original' && page.quad ? page.quad.map((p) => ({ x: p.x * full.width, y: p.y * full.height })) : null;
+  const r = await processPixels({ data: full.data.buffer, w: full.width, h: full.height, quad, mode: page.mode, rotation: page.rotation || 0 });
+  const c = newCanvas(r.w, r.h);
+  c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(r.data), r.w, r.h), 0, 0);
+  const q = page.mode === 'scan' ? Math.min(settings.quality, 0.85) : settings.quality;
+  const out = await toBlob(c, 'image/jpeg', q);
+  const ts = Math.min(1, 360 / Math.max(r.w, r.h));
+  const tc = newCanvas(Math.round(r.w * ts), Math.round(r.h * ts));
+  tc.getContext('2d').drawImage(c, 0, 0, tc.width, tc.height);
+  const thumb = await toBlob(tc, 'image/jpeg', 0.72);
+  c.width = c.height = tc.width = tc.height = 0;
+  return { out, thumb, outW: r.w, outH: r.h };
+}
+
+let chain = Promise.resolve();
+function enqueue(fn) { const p = chain.then(fn); chain = p.catch(() => {}); return p; }
+
+async function processPage(page) {
+  const orig = await db.get('blobs', page.id + '/orig');
+  if (!orig) { await removePages([page.id]); return; }
+  const { img, done } = await loadImage(orig);
+  try {
+    if (page.quad === undefined) {
+      page.detected = detectOnImage(img) || page.hint || null;
+      page.quad = page.detected;
+    }
+    delete page.hint;
+    page.w = img.naturalWidth;
+    page.h = img.naturalHeight;
+    const r = await renderOutput(page, img);
+    await db.put('blobs', r.out, page.id + '/out');
+    Object.assign(page, { thumb: r.thumb, outW: r.outW, outH: r.outH, pending: false, error: undefined });
+    await db.put('pages', page);
+  } finally { done(); }
+}
+
+async function addPhoto(blob, hint) {
+  const page = { id: uid(), created: nextCreated(), mode: settings.mode, rotation: 0, pending: true };
+  if (hint) page.hint = hint;
+  await db.put('blobs', blob, page.id + '/orig');
+  await db.put('pages', page);
+  state.pages.unshift(page);
+  renderHome();
+  requestPersist();
+  enqueue(() => processPage(page))
+    .catch((e) => { page.error = e.message || String(e); toast('Processing failed: ' + page.error); })
+    .finally(() => { updateTile(page); if (state.view === 'camera') updateCamThumb(page); });
+  return page;
+}
+
+let persistAsked = false;
+function requestPersist() {
+  if (persistAsked || !navigator.storage?.persist) return;
+  persistAsked = true;
+  navigator.storage.persist().catch(() => {});
+}
+
+async function removePages(ids) {
+  const set = new Set(ids);
+  state.pages = state.pages.filter((p) => !set.has(p.id));
+  state.selected = state.selected.filter((id) => !set.has(id));
+  for (const id of ids) { const e = thumbUrls.get(id); if (e) URL.revokeObjectURL(e.url); thumbUrls.delete(id); }
+  await db.delMany('pages', ids);
+  await db.delMany('blobs', ids.flatMap((id) => [id + '/orig', id + '/out']));
+  renderHome();
+}
+
+// ---------- home screen ----------
+function thumbUrl(p) {
+  if (!p.thumb) return '';
+  let e = thumbUrls.get(p.id);
+  if (!e || e.blob !== p.thumb) {
+    if (e) URL.revokeObjectURL(e.url);
+    e = { blob: p.thumb, url: URL.createObjectURL(p.thumb) };
+    thumbUrls.set(p.id, e);
+  }
+  return e.url;
+}
+function tileEl(p) {
+  const b = document.createElement('button');
+  b.className = 'tile';
+  b.dataset.id = p.id;
+  const idx = state.selected.indexOf(p.id);
+  if (idx >= 0) b.classList.add('sel');
+  let inner = p.thumb ? `<img src="${thumbUrl(p)}" alt="" decoding="async">` : p.error ? `<div class="err">Failed – tap to retry</div>` : '<div class="spin"></div>';
+  inner += `<span class="badge">${MODES[p.mode] || ''}</span>`;
+  if (state.selecting) inner += `<span class="check">${idx >= 0 ? idx + 1 : ''}</span>`;
+  b.innerHTML = inner;
+  return b;
+}
+function updateTile(p) {
+  const el = document.querySelector(`.tile[data-id="${p.id}"]`);
+  if (el) el.replaceWith(tileEl(p));
+}
+function renderHome() {
+  const pagesTab = state.tab === 'pages';
+  $('#cntPages').textContent = state.pages.length ? `(${state.pages.length})` : '';
+  $('#cntDocs').textContent = state.docs.length ? `(${state.docs.length})` : '';
+  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === state.tab));
+  $('#grid').hidden = !pagesTab;
+  $('#emptyPages').hidden = !pagesTab || state.pages.length > 0;
+  $('#docs').hidden = pagesTab;
+  $('#emptyDocs').hidden = pagesTab || state.docs.length > 0;
+  if (pagesTab) $('#grid').replaceChildren(...state.pages.map(tileEl));
+  else renderDocs();
+  const sel = state.selecting && pagesTab;
+  $('#barNormal').hidden = sel;
+  $('#barSelect').hidden = !sel;
+  $('#btnSelectAll').hidden = !sel;
+  $('#btnSelectAll').textContent = state.selected.length === state.pages.length && state.pages.length ? 'Select none' : 'Select all';
+  $('#btnMakePdf').textContent = state.selected.length ? `Create PDF (${state.selected.length})` : 'Create PDF';
+  $('#btnMakePdf').disabled = !state.selected.length;
+  $('#btnDelSel').disabled = !state.selected.length;
+}
+function renderDocs() {
+  $('#docs').replaceChildren(...state.docs.map((d) => {
+    const li = document.createElement('li');
+    const b = document.createElement('button');
+    b.dataset.id = d.id;
+    b.innerHTML = `<span class="ic">PDF</span><span><div class="nm"></div><div class="meta"></div></span>`;
+    b.querySelector('.nm').textContent = d.name;
+    b.querySelector('.meta').textContent = `${d.pages} page${d.pages === 1 ? '' : 's'} · ${fmtSize(d.size)} · ${fmtDate(d.created)}`;
+    li.append(b);
+    return li;
+  }));
+}
+function setSelecting(on, ids = []) {
+  state.selecting = on;
+  state.selected = on ? ids.slice() : [];
+  renderHome();
+}
+
+// ---------- camera ----------
+const cam = { stream: null, track: null, timer: 0, quad: null, lastSeen: 0, stableSince: 0, lastShot: 0, autoLock: false, busy: false, session: [], torch: false, imageCapture: null, starting: false };
+const video = $('#video'), overlay = $('#overlay');
+const small = document.createElement('canvas');
+const sctx = small.getContext('2d', { willReadFrequently: true });
+
+async function startCamera() {
+  cam.session = [];
+  cam.quad = null;
+  $('#camCount').hidden = true;
+  $('#camThumbImg').hidden = true;
+  updateCamButtons();
+  $('#camMsg').hidden = true;
+  if (!navigator.mediaDevices?.getUserMedia) {
+    camError('Camera is not available in this browser. Use Import instead.');
+    return;
+  }
+  if (cam.starting) return;
+  cam.starting = true;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 4096 }, height: { ideal: 3072 } },
+    });
+    if (state.view !== 'camera') { stream.getTracks().forEach((t) => t.stop()); return; }
+    cam.stream = stream;
+    cam.track = stream.getVideoTracks()[0];
+    video.srcObject = stream;
+    await video.play().catch(() => {});
+    const caps = cam.track.getCapabilities?.() || {};
+    $('#camTorch').hidden = !caps.torch;
+    cam.imageCapture = null;
+    if ('ImageCapture' in window) { try { cam.imageCapture = new ImageCapture(cam.track); } catch { /* ignore */ } }
+    loop();
+  } catch (e) {
+    camError(e.name === 'NotAllowedError'
+      ? 'Camera permission was denied. Allow camera access for this site in your browser settings (iOS: Settings › Safari › Camera), then try again.'
+      : 'Could not start the camera: ' + (e.message || e.name));
+  } finally { cam.starting = false; }
+}
+function camError(msg) { const m = $('#camMsg'); m.textContent = msg; m.hidden = false; }
+function stopCamera() {
+  clearTimeout(cam.timer);
+  cam.timer = 0;
+  cam.stream?.getTracks().forEach((t) => t.stop());
+  cam.stream = cam.track = cam.imageCapture = null;
+  cam.torch = false;
+  video.srcObject = null;
+  const ids = cam.session.slice();
+  cam.session = [];
+  if (ids.length) { state.tab = 'pages'; setSelecting(true, ids); }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && state.view === 'camera' && (!cam.track || cam.track.readyState === 'ended')) {
+    const session = cam.session;
+    startCamera().then(() => { cam.session = session; });
+  }
+});
+
+function loop() {
+  if (state.view !== 'camera' || !cam.stream) return;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (vw && vh) {
+    const s = 320 / Math.max(vw, vh);
+    const sw = Math.round(vw * s), sh = Math.round(vh * s);
+    if (small.width !== sw || small.height !== sh) { small.width = sw; small.height = sh; }
+    sctx.drawImage(video, 0, 0, sw, sh);
+    const r = detectDocument(sctx.getImageData(0, 0, sw, sh).data, sw, sh);
+    updateLiveQuad(r && r.quad);
+    drawOverlay();
+    maybeAutoCapture();
+  }
+  cam.timer = setTimeout(() => requestAnimationFrame(loop), 70);
+}
+const maxDist = (a, b) => Math.max(...a.map((p, i) => Math.hypot(p.x - b[i].x, p.y - b[i].y)));
+function updateLiveQuad(q) {
+  const now = performance.now();
+  if (!q) {
+    if (now - cam.lastSeen > 500) { cam.quad = null; cam.stableSince = 0; cam.autoLock = false; }
+    return;
+  }
+  cam.lastSeen = now;
+  if (cam.quad && maxDist(q, cam.quad) < 0.08) {
+    const moved = maxDist(q, cam.quad);
+    cam.quad = cam.quad.map((p, i) => ({ x: p.x * 0.55 + q[i].x * 0.45, y: p.y * 0.55 + q[i].y * 0.45 }));
+    if (moved < 0.02) { if (!cam.stableSince) cam.stableSince = now; } else cam.stableSince = 0;
+  } else {
+    cam.quad = q;
+    cam.stableSince = 0;
+    cam.autoLock = false;
+  }
+}
+function videoRect() {
+  const cw = overlay.clientWidth, ch = overlay.clientHeight, vw = video.videoWidth, vh = video.videoHeight;
+  const s = Math.min(cw / vw, ch / vh);
+  return { x: (cw - vw * s) / 2, y: (ch - vh * s) / 2, w: vw * s, h: vh * s };
+}
+function drawOverlay() {
+  const dpr = window.devicePixelRatio || 1;
+  const cw = overlay.clientWidth, ch = overlay.clientHeight;
+  if (overlay.width !== Math.round(cw * dpr) || overlay.height !== Math.round(ch * dpr)) {
+    overlay.width = Math.round(cw * dpr);
+    overlay.height = Math.round(ch * dpr);
+  }
+  const ctx = overlay.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cw, ch);
+  const hint = $('#camHint span');
+  if (!cam.quad) { hint.textContent = 'Point at a document'; return; }
+  const r = videoRect();
+  const pts = cam.quad.map((p) => [r.x + p.x * r.w, r.y + p.y * r.h]);
+  const stable = cam.stableSince && performance.now() - cam.stableSince > 400;
+  const color = stable ? '61,220,132' : '79,140,255';
+  ctx.beginPath();
+  pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+  ctx.closePath();
+  ctx.fillStyle = `rgba(${color},0.22)`;
+  ctx.fill();
+  ctx.lineWidth = 3;
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = `rgb(${color})`;
+  ctx.stroke();
+  for (const [x, y] of pts) { ctx.beginPath(); ctx.arc(x, y, 7, 0, Math.PI * 2); ctx.fillStyle = `rgb(${color})`; ctx.fill(); }
+  hint.textContent = settings.autoCapture ? (cam.autoLock ? 'Captured – move to the next page' : 'Hold steady…') : 'Document detected – tap to capture';
+}
+function maybeAutoCapture() {
+  if (!settings.autoCapture || !cam.quad || cam.autoLock || cam.busy || !cam.stableSince) return;
+  const now = performance.now();
+  if (now - cam.stableSince > 1200 && now - cam.lastShot > 2000) { cam.autoLock = true; capture(); }
+}
+async function capture() {
+  if (cam.busy || !cam.stream) return;
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw) return;
+  cam.busy = true;
+  cam.lastShot = performance.now();
+  const f = $('#flash');
+  f.style.transition = 'none';
+  f.style.opacity = '0.7';
+  requestAnimationFrame(() => { f.style.transition = ''; f.style.opacity = '0'; });
+  navigator.vibrate?.(30);
+  try {
+    let blob = null, fromVideo = false;
+    if (cam.imageCapture) {
+      try { blob = await cam.imageCapture.takePhoto(); } catch { blob = null; }
+    }
+    if (!blob) {
+      const c = newCanvas(vw, vh);
+      c.getContext('2d').drawImage(video, 0, 0, vw, vh);
+      blob = await toBlob(c, 'image/jpeg', 0.92);
+      c.width = c.height = 0;
+      fromVideo = true;
+    }
+    const hint = fromVideo && cam.quad ? cam.quad.map((p) => ({ ...p })) : null;
+    const page = await addPhoto(blob, hint);
+    cam.session.push(page.id);
+    const cnt = $('#camCount');
+    cnt.textContent = cam.session.length;
+    cnt.hidden = false;
+  } catch (e) {
+    toast('Capture failed: ' + (e.message || e));
+  } finally { cam.busy = false; }
+}
+function updateCamThumb(page) {
+  if (!cam.session.includes(page.id) || !page.thumb) return;
+  const img = $('#camThumbImg');
+  img.src = thumbUrl(page);
+  img.hidden = false;
+}
+function updateCamButtons() {
+  $('#camMode').textContent = MODE_LABEL[settings.mode];
+  $('#camAuto').textContent = settings.autoCapture ? 'Auto: on' : 'Auto: off';
+  $('#camAuto').classList.toggle('on', settings.autoCapture);
+  $('#camTorch').classList.toggle('on', cam.torch);
+}
+
+// ---------- page editor (crop corners, style, rotation) ----------
+const ed = { page: null, quad: null, mode: 'scan', rotation: 0, url: null, orig: null, out: null, cache: null, drag: -1, previewOn: false, previewUrl: null };
+const edImg = $('#edImg'), edSvg = $('#edSvg'), stage = $('#stage'), loupe = $('#loupe');
+
+async function openEditor(id) {
+  const page = state.pages.find((p) => p.id === id);
+  if (!page) return;
+  if (page.error) {
+    page.error = undefined;
+    page.pending = true;
+    updateTile(page);
+    enqueue(() => processPage(page))
+      .catch((e) => { page.error = e.message; toast('Processing failed: ' + e.message); })
+      .finally(() => updateTile(page));
+    return;
+  }
+  if (page.pending) { toast('Still processing…'); return; }
+  const orig = await db.get('blobs', id + '/orig');
+  if (!orig) { toast('Original photo is missing.'); return; }
+  Object.assign(ed, {
+    page, orig, out: null, cache: null, previewOn: false,
+    quad: (page.quad || FULL).map((p) => ({ ...p })),
+    mode: page.mode, rotation: page.rotation || 0,
+  });
+  ed.url = URL.createObjectURL(orig);
+  edImg.src = ed.url;
+  await edImg.decode().catch(() => {});
+  openView('editor');
+  layoutEditor();
+  updateEditorUI();
+  db.get('blobs', id + '/out').then((b) => { if (ed.page === page) ed.out = b; });
+}
+function closeEditor() {
+  if (ed.url) URL.revokeObjectURL(ed.url);
+  if (ed.previewUrl) URL.revokeObjectURL(ed.previewUrl);
+  Object.assign(ed, { page: null, url: null, previewUrl: null, orig: null, out: null, cache: null });
+  edImg.removeAttribute('src');
+  $('#edPrev').removeAttribute('src');
+}
+function imgRect() {
+  const sw = stage.clientWidth, sh = stage.clientHeight;
+  const iw = edImg.naturalWidth || 1, ih = edImg.naturalHeight || 1;
+  const s = Math.min((sw - 24) / iw, (sh - 24) / ih);
+  const w = iw * s, h = ih * s;
+  return { x: (sw - w) / 2, y: (sh - h) / 2, w, h };
+}
+function layoutEditor() {
+  if (state.view !== 'editor') return;
+  const r = imgRect();
+  for (const el of [edImg, edSvg]) Object.assign(el.style, { left: r.x + 'px', top: r.y + 'px', width: r.w + 'px', height: r.h + 'px' });
+  edSvg.setAttribute('viewBox', `0 0 ${r.w} ${r.h}`);
+  drawEditor();
+}
+function drawEditor() {
+  const r = imgRect();
+  if (ed.mode === 'original') { edSvg.innerHTML = ''; return; }
+  const pts = ed.quad.map((p) => [p.x * r.w, p.y * r.h]);
+  const poly = pts.map((p) => p.join(',')).join(' ');
+  edSvg.innerHTML =
+    `<path d="M-2000,-2000H${r.w + 2000}V${r.h + 2000}H-2000Z M${pts.map((p) => p.join(',')).join(' L')}Z" fill="rgba(0,0,0,.5)" fill-rule="evenodd"/>` +
+    `<polygon points="${poly}" fill="rgba(79,140,255,.12)" stroke="#4f8cff" stroke-width="2.5" stroke-linejoin="round"/>` +
+    pts.map(([x, y], i) => `<circle cx="${x}" cy="${y}" r="${ed.drag === i ? 14 : 11}" fill="rgba(79,140,255,.35)" stroke="#fff" stroke-width="2.5"/>`).join('');
+}
+function updateEditorUI() {
+  document.querySelectorAll('#edModes button').forEach((b) => b.classList.toggle('on', b.dataset.mode === ed.mode));
+  const crop = ed.mode !== 'original';
+  $('#edAuto').disabled = $('#edFull').disabled = !crop;
+  $('#edRotate').textContent = ed.rotation ? `Rotate ↻ ${ed.rotation}°` : 'Rotate ↻';
+  $('#edPreview').classList.toggle('on', ed.previewOn);
+  $('#edPreview').textContent = ed.previewOn ? 'Edit corners' : 'Preview';
+  $('#edPrev').hidden = !ed.previewOn;
+  drawEditor();
+}
+function editKey() { return JSON.stringify([ed.mode, ed.rotation, ed.mode === 'original' ? null : ed.quad]); }
+async function editorRender() {
+  const key = editKey();
+  if (ed.cache?.key === key) return ed.cache.result;
+  $('#edBusy').hidden = false;
+  try {
+    const { img, done } = await loadImage(ed.orig);
+    try {
+      const result = await renderOutput({ ...ed.page, quad: ed.quad, mode: ed.mode, rotation: ed.rotation }, img);
+      ed.cache = { key, result };
+      return result;
+    } finally { done(); }
+  } finally { $('#edBusy').hidden = true; }
+}
+async function showPreview() {
+  const page = ed.page;
+  const r = await editorRender();
+  if (ed.page !== page || !ed.previewOn) return;
+  if (ed.previewUrl) URL.revokeObjectURL(ed.previewUrl);
+  ed.previewUrl = URL.createObjectURL(r.out);
+  $('#edPrev').src = ed.previewUrl;
+}
+function invalidatePreview() { if (ed.previewOn) showPreview().catch((e) => toast(e.message)); }
+
+stage.addEventListener('pointerdown', (e) => {
+  if (ed.previewOn || ed.mode === 'original' || !ed.page) return;
+  const r = imgRect(), sr = stage.getBoundingClientRect();
+  const px = e.clientX - sr.left - r.x, py = e.clientY - sr.top - r.y;
+  let best = -1, bd = 56;
+  ed.quad.forEach((p, i) => { const d = Math.hypot(p.x * r.w - px, p.y * r.h - py); if (d < bd) { bd = d; best = i; } });
+  if (best < 0) return;
+  ed.drag = best;
+  ed.grab = { dx: ed.quad[best].x * r.w - px, dy: ed.quad[best].y * r.h - py };
+  stage.setPointerCapture(e.pointerId);
+  moveCorner(e);
+  e.preventDefault();
+});
+stage.addEventListener('pointermove', (e) => { if (ed.drag >= 0) moveCorner(e); });
+const endDrag = () => { if (ed.drag < 0) return; ed.drag = -1; loupe.hidden = true; drawEditor(); };
+stage.addEventListener('pointerup', endDrag);
+stage.addEventListener('pointercancel', endDrag);
+function moveCorner(e) {
+  const r = imgRect(), sr = stage.getBoundingClientRect();
+  const x = Math.min(1, Math.max(0, (e.clientX - sr.left - r.x + ed.grab.dx) / r.w));
+  const y = Math.min(1, Math.max(0, (e.clientY - sr.top - r.y + ed.grab.dy) / r.h));
+  ed.quad[ed.drag] = { x, y };
+  drawEditor();
+  drawLoupe(x, y, r);
+}
+function drawLoupe(nx, ny, r) {
+  const dpr = window.devicePixelRatio || 1, size = 120;
+  if (loupe.width !== size * dpr) { loupe.width = loupe.height = size * dpr; }
+  loupe.hidden = false;
+  loupe.style.left = nx < 0.5 ? `${stage.clientWidth - size - 8}px` : '8px';
+  const ctx = loupe.getContext('2d');
+  const iw = edImg.naturalWidth, ih = edImg.naturalHeight;
+  const zoom = 3 * (r.w / iw); // css px per image px
+  const span = size / zoom;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, size, size);
+  ctx.drawImage(edImg, nx * iw - span / 2, ny * ih - span / 2, span, span, 0, 0, size, size);
+  ctx.strokeStyle = '#4f8cff';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(size / 2, 0); ctx.lineTo(size / 2, size);
+  ctx.moveTo(0, size / 2); ctx.lineTo(size, size / 2);
+  ctx.stroke();
+}
+window.addEventListener('resize', () => { if (state.view === 'editor') layoutEditor(); });
+
+// ---------- PDF creation & export ----------
+let pdfOrder = [];
+function openPdfDialog() {
+  pdfOrder = state.selected.filter((id) => state.pages.some((p) => p.id === id));
+  if (!pdfOrder.length) return;
+  $('#pdfName').value = defaultName();
+  $('#pdfSize').value = settings.pageSize;
+  renderPdfOrder();
+  $('#pdfDlg').showModal();
+}
+function renderPdfOrder() {
+  $('#pdfOrder').replaceChildren(...pdfOrder.map((id, i) => {
+    const p = state.pages.find((x) => x.id === id);
+    const li = document.createElement('li');
+    li.innerHTML = `<img alt=""><span>Page ${i + 1}${p.pending ? ' (processing…)' : ''}</span><button data-a="up" ${i ? '' : 'disabled'}>↑</button><button data-a="down" ${i < pdfOrder.length - 1 ? '' : 'disabled'}>↓</button><button data-a="rm">✕</button>`;
+    if (p.thumb) li.querySelector('img').src = thumbUrl(p);
+    li.dataset.i = i;
+    return li;
+  }));
+  $('#pdfGo').disabled = !pdfOrder.length;
+}
+$('#pdfOrder').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  const i = +b.closest('li').dataset.i;
+  if (b.dataset.a === 'up') [pdfOrder[i - 1], pdfOrder[i]] = [pdfOrder[i], pdfOrder[i - 1]];
+  else if (b.dataset.a === 'down') [pdfOrder[i + 1], pdfOrder[i]] = [pdfOrder[i], pdfOrder[i + 1]];
+  else pdfOrder.splice(i, 1);
+  renderPdfOrder();
+});
+async function createPdf() {
+  const name = $('#pdfName').value.trim() || defaultName();
+  const pageSize = $('#pdfSize').value;
+  $('#pdfDlg').close();
+  busy('Creating PDF…');
+  try {
+    await chain; // wait for any pages still processing
+    const [{ buildPdf }] = await Promise.all([import('./pdf.js')]);
+    const images = [];
+    for (const id of pdfOrder) {
+      const p = state.pages.find((x) => x.id === id);
+      const blob = p && (await db.get('blobs', id + '/out'));
+      if (blob) images.push({ blob, w: p.outW, h: p.outH });
+    }
+    if (!images.length) throw new Error('No processed pages to include.');
+    const pdf = await buildPdf(images, { pageSize, title: name });
+    const doc = { id: uid(), name, created: Date.now(), pages: images.length, size: pdf.size, pageIds: pdfOrder.slice() };
+    await db.put('blobs', pdf, doc.id + '/pdf');
+    await db.put('docs', doc);
+    state.docs.unshift(doc);
+    state.tab = 'pdfs';
+    setSelecting(false);
+    busy();
+    openExport(doc, pdf);
+  } catch (e) {
+    busy();
+    toast('Could not create PDF: ' + (e.message || e), 4000);
+  }
+}
+
+const exp = { doc: null, blob: null };
+async function openExport(doc, blob) {
+  exp.doc = doc;
+  exp.blob = blob || (await db.get('blobs', doc.id + '/pdf'));
+  if (!exp.blob) { toast('PDF data is missing.'); return; }
+  $('#expName').textContent = doc.name;
+  $('#expInfo').textContent = `${doc.pages} page${doc.pages === 1 ? '' : 's'} · ${fmtSize(doc.size)} · saved in the app`;
+  $('#expShare').hidden = !canShareFile(new File([exp.blob], 'x.pdf', { type: 'application/pdf' }));
+  if (settings.driveClientId && navigator.onLine) import('./drive.js').then((d) => d.preload()).catch(() => {});
+  $('#expDlg').showModal();
+}
+function canShareFile(file) { try { return !!navigator.canShare?.({ files: [file] }); } catch { return false; } }
+const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+function downloadBlob(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+}
+async function shareFile(blob, name, type) {
+  const file = new File([blob], name, { type });
+  try { await navigator.share({ files: [file], title: name }); return true; } catch (e) {
+    if (e.name === 'AbortError') return false;
+    throw e;
+  }
+}
+async function saveToDevice() {
+  const { doc, blob } = exp;
+  const name = fileName(doc.name);
+  if (window.showSaveFilePicker) {
+    try {
+      const h = await window.showSaveFilePicker({ suggestedName: name, types: [{ description: 'PDF document', accept: { 'application/pdf': ['.pdf'] } }] });
+      const w = await h.createWritable();
+      await w.write(blob);
+      await w.close();
+      toast('Saved ' + name);
+      return;
+    } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  // iOS: the share sheet's "Save to Files" lets you choose any folder (iCloud Drive, On My iPhone, Google Drive…)
+  if (isIOS && canShareFile(new File([blob], name, { type: 'application/pdf' }))) {
+    toast('Choose “Save to Files” to pick a folder');
+    await shareFile(blob, name, 'application/pdf');
+    return;
+  }
+  downloadBlob(blob, name);
+  toast('Downloading ' + name);
+}
+
+// ---------- settings ----------
+async function openSettings() {
+  $('#setMode').value = settings.mode;
+  $('#setAuto').checked = settings.autoCapture;
+  $('#setSize').value = settings.pageSize;
+  $('#setQ').value = settings.quality;
+  $('#setQv').textContent = Math.round(settings.quality * 100) + '%';
+  $('#setDrive').value = settings.driveClientId;
+  $('#setStorage').textContent = '…';
+  $('#setDlg').showModal();
+  try {
+    const est = await navigator.storage?.estimate?.();
+    const persisted = await navigator.storage?.persisted?.();
+    $('#setStorage').textContent = (est ? `Using ${fmtSize(est.usage || 0)} of about ${fmtSize(est.quota || 0)} available. ` : '') +
+      (persisted ? 'Storage is persistent (won’t be cleared automatically).' : isIOS ? 'Tip: Add to Home Screen so iOS keeps your scans permanently.' : 'Storage may be cleared by the browser if the device runs low on space.');
+  } catch { $('#setStorage').textContent = ''; }
+}
+function readSettings() {
+  settings.mode = $('#setMode').value;
+  settings.autoCapture = $('#setAuto').checked;
+  settings.pageSize = $('#setSize').value;
+  settings.quality = +$('#setQ').value;
+  settings.driveClientId = $('#setDrive').value.trim();
+  saveSettings();
+}
+
+// ---------- wire up ----------
+function bind() {
+  document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => { state.tab = t.dataset.tab; renderHome(); }));
+  $('#btnScan').addEventListener('click', () => openView('camera'));
+  $('#btnImport').addEventListener('click', () => $('#fileInput').click());
+  $('#fileInput').addEventListener('change', async (e) => {
+    const files = [...e.target.files];
+    e.target.value = '';
+    state.tab = 'pages';
+    const ids = [];
+    for (const f of files) ids.push((await addPhoto(f)).id);
+    if (ids.length) setSelecting(true, ids);
+  });
+  $('#btnSelect').addEventListener('click', () => { state.tab = 'pages'; setSelecting(true); });
+  $('#btnCancelSel').addEventListener('click', () => setSelecting(false));
+  $('#btnSelectAll').addEventListener('click', () => {
+    state.selected = state.selected.length === state.pages.length ? [] : state.pages.map((p) => p.id).reverse();
+    renderHome();
+  });
+  $('#btnMakePdf').addEventListener('click', openPdfDialog);
+  $('#btnDelSel').addEventListener('click', async () => {
+    const n = state.selected.length;
+    if (!n || !confirm(`Delete ${n} photo${n === 1 ? '' : 's'} from this device? This cannot be undone.`)) return;
+    await removePages(state.selected.slice());
+    setSelecting(false);
+  });
+  $('#grid').addEventListener('click', (e) => {
+    const t = e.target.closest('.tile');
+    if (!t) return;
+    const id = t.dataset.id;
+    if (state.selecting) {
+      const i = state.selected.indexOf(id);
+      if (i >= 0) state.selected.splice(i, 1); else state.selected.push(id);
+      renderHome();
+    } else openEditor(id).catch((err) => toast(err.message));
+  });
+  $('#docs').addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    const doc = b && state.docs.find((d) => d.id === b.dataset.id);
+    if (doc) openExport(doc).catch((err) => toast(err.message));
+  });
+
+  // camera
+  $('#camClose').addEventListener('click', closeView);
+  $('#camDone').addEventListener('click', closeView);
+  $('#camThumb').addEventListener('click', closeView);
+  $('#camShutter').addEventListener('click', capture);
+  $('#camMode').addEventListener('click', () => {
+    const order = ['scan', 'color', 'original'];
+    settings.mode = order[(order.indexOf(settings.mode) + 1) % 3];
+    saveSettings();
+    updateCamButtons();
+    toast(`New photos: ${MODE_LABEL[settings.mode]}`, 1500);
+  });
+  $('#camAuto').addEventListener('click', () => {
+    settings.autoCapture = !settings.autoCapture;
+    cam.autoLock = false;
+    saveSettings();
+    updateCamButtons();
+  });
+  $('#camTorch').addEventListener('click', async () => {
+    cam.torch = !cam.torch;
+    try { await cam.track?.applyConstraints({ advanced: [{ torch: cam.torch }] }); } catch { cam.torch = false; }
+    updateCamButtons();
+  });
+
+  // editor
+  $('#edBack').addEventListener('click', closeView);
+  document.querySelectorAll('#edModes button').forEach((b) => b.addEventListener('click', () => {
+    ed.mode = b.dataset.mode;
+    updateEditorUI();
+    invalidatePreview();
+  }));
+  $('#edAuto').addEventListener('click', async () => {
+    let q = ed.page.detected;
+    if (!q) { const { img, done } = await loadImage(ed.orig); try { q = detectOnImage(img); } finally { done(); } }
+    if (!q) { toast('No document edges found – drag the corners manually.'); return; }
+    ed.quad = q.map((p) => ({ ...p }));
+    drawEditor();
+    invalidatePreview();
+  });
+  $('#edFull').addEventListener('click', () => { ed.quad = FULL.map((p) => ({ ...p })); drawEditor(); invalidatePreview(); });
+  $('#edRotate').addEventListener('click', () => { ed.rotation = (ed.rotation + 90) % 360; updateEditorUI(); if (!ed.previewOn) { ed.previewOn = true; updateEditorUI(); } invalidatePreview(); });
+  $('#edPreview').addEventListener('click', () => { ed.previewOn = !ed.previewOn; updateEditorUI(); invalidatePreview(); });
+  $('#edSave').addEventListener('click', async () => {
+    const page = ed.page;
+    if (!page) return;
+    const unchanged = page.mode === ed.mode && (page.rotation || 0) === ed.rotation && JSON.stringify(page.quad || FULL) === JSON.stringify(ed.quad);
+    if (unchanged) { closeView(); return; }
+    try {
+      const r = await editorRender();
+      await db.put('blobs', r.out, page.id + '/out');
+      Object.assign(page, { mode: ed.mode, rotation: ed.rotation, quad: ed.quad.map((p) => ({ ...p })), thumb: r.thumb, outW: r.outW, outH: r.outH });
+      await db.put('pages', page);
+      updateTile(page);
+      closeView();
+    } catch (e) { toast('Could not save: ' + e.message); }
+  });
+  $('#edShare').addEventListener('click', async () => {
+    const blob = ed.cache?.key === editKey() ? ed.cache.result.out : ed.out;
+    if (!blob) { toast('Image not ready yet.'); return; }
+    const name = `page-${ed.page.id}.jpg`;
+    try {
+      if (canShareFile(new File([blob], name, { type: 'image/jpeg' }))) await shareFile(blob, name, 'image/jpeg');
+      else downloadBlob(blob, name);
+    } catch (e) { toast(e.message); }
+  });
+  $('#edDelete').addEventListener('click', async () => {
+    if (!ed.page || !confirm('Delete this photo from the device? This cannot be undone.')) return;
+    const id = ed.page.id;
+    closeView();
+    await removePages([id]);
+  });
+
+  // pdf dialogs
+  $('#pdfCancel').addEventListener('click', () => $('#pdfDlg').close());
+  $('#pdfGo').addEventListener('click', createPdf);
+  $('#expClose').addEventListener('click', () => { $('#expDlg').close(); renderHome(); });
+  $('#expSave').addEventListener('click', () => saveToDevice().catch((e) => toast(e.message)));
+  $('#expShare').addEventListener('click', () => shareFile(exp.blob, fileName(exp.doc.name), 'application/pdf').catch((e) => toast(e.message)));
+  $('#expOpen').addEventListener('click', () => {
+    const url = URL.createObjectURL(exp.blob);
+    const w = window.open(url, '_blank');
+    if (!w) location.href = url;
+    setTimeout(() => URL.revokeObjectURL(url), 120000);
+  });
+  $('#expDrive').addEventListener('click', async () => {
+    if (!settings.driveClientId) {
+      toast('Add a Google OAuth Client ID in Settings first – or use Share and pick the Google Drive app.', 5000);
+      return;
+    }
+    const b = $('#expDrive span');
+    const label = b.textContent;
+    b.textContent = 'Uploading…';
+    try {
+      const drive = await import('./drive.js');
+      const r = await drive.upload(exp.blob, fileName(exp.doc.name), settings.driveClientId);
+      toast(`Uploaded to Google Drive › DocScan › ${r.name}`, 4000);
+    } catch (e) { toast(e.message, 5000); } finally { b.textContent = label; }
+  });
+  $('#expRename').addEventListener('click', async () => {
+    const n = prompt('PDF name', exp.doc.name);
+    if (!n || !n.trim()) return;
+    exp.doc.name = n.trim();
+    await db.put('docs', exp.doc);
+    $('#expName').textContent = exp.doc.name;
+    renderHome();
+  });
+  $('#expDelete').addEventListener('click', async () => {
+    if (!confirm(`Delete “${exp.doc.name}”? The photos stay in the app.`)) return;
+    const id = exp.doc.id;
+    state.docs = state.docs.filter((d) => d.id !== id);
+    await db.del('docs', id);
+    await db.del('blobs', id + '/pdf');
+    $('#expDlg').close();
+    renderHome();
+  });
+
+  // settings
+  $('#btnSettings').addEventListener('click', openSettings);
+  $('#setQ').addEventListener('input', () => { $('#setQv').textContent = Math.round($('#setQ').value * 100) + '%'; });
+  $('#setClose').addEventListener('click', () => { readSettings(); $('#setDlg').close(); });
+  $('#setDlg').addEventListener('close', readSettings);
+}
+
+async function init() {
+  history.replaceState({ view: 'home' }, '');
+  bind();
+  renderHome();
+  try {
+    const [pages, docs] = await Promise.all([db.getAll('pages'), db.getAll('docs')]);
+    state.pages = pages.sort((a, b) => b.created - a.created);
+    state.docs = docs.sort((a, b) => b.created - a.created);
+    createdSeq = state.pages[0]?.created || 0;
+  } catch (e) {
+    toast('Could not open storage: ' + (e.message || e), 5000);
+  }
+  renderHome();
+  for (const p of state.pages) {
+    if (p.pending) enqueue(() => processPage(p)).catch((e) => { p.error = e.message; }).finally(() => updateTile(p));
+  }
+  const devHost = /^(localhost|127\.0\.0\.1)$/.test(location.hostname) && !location.search.includes('sw');
+  if ('serviceWorker' in navigator && location.protocol !== 'file:' && !devHost) {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
+}
+init();
