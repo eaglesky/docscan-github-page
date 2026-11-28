@@ -5,27 +5,37 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>DocScan</title>
 <meta name="description" content="Scan documents offline and combine photos into a PDF.">
-<meta name="theme-color" content="#0f1115">
+<meta name="theme-color" content="#ffffff">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="DocScan">
+<script>
+(function(){var t;try{t=JSON.parse(localStorage.getItem('docscan.settings')||'{}').theme}catch(e){}
+var d=t==='dark'||(t==='system'&&matchMedia('(prefers-color-scheme: dark)').matches);
+document.documentElement.dataset.theme=d?'dark':'light';
+document.querySelector('meta[name=theme-color]').content=d?'#0f1115':'#ffffff'})();
+</script>
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="icon" type="image/png" href="icons/icon-192.png">
+<link rel="icon" type="image/svg+xml" href="icons/icon.svg">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="modulepreload" href="app.js">
 <link rel="modulepreload" href="db.js">
 <link rel="modulepreload" href="detect.js">
 <style>
-:root{--bg:#0f1115;--panel:#181b22;--panel2:#20242d;--line:#2a2f3a;--text:#e8eaf0;--muted:#9aa3b2;--accent:#4f8cff;--danger:#ff5a5f;--ok:#3ddc84;
-  --st:env(safe-area-inset-top,0px);--sb:env(safe-area-inset-bottom,0px);--sl:env(safe-area-inset-left,0px);--sr:env(safe-area-inset-right,0px);color-scheme:dark}
+:root{--bg:#ffffff;--bg2:#eef0f4;--panel:#f6f7f9;--panel2:#eef1f5;--line:#dde2ea;--line2:#c4cbd6;--text:#151922;--muted:#5d6676;--accent:#2f6bff;--danger:#e5484d;--ok:#1fa463;
+  --tile:#eef0f4;--spin:#2f6bff;--spin-track:#2f6bff33;--press:.93;--shadow:0 1px 2px #0000000f;
+  --st:env(safe-area-inset-top,0px);--sb:env(safe-area-inset-bottom,0px);--sl:env(safe-area-inset-left,0px);--sr:env(safe-area-inset-right,0px);color-scheme:light}
+:root[data-theme=dark]{--bg:#0f1115;--bg2:#0b0c0f;--panel:#181b22;--panel2:#20242d;--line:#2a2f3a;--line2:#3a4150;--text:#e8eaf0;--muted:#9aa3b2;--accent:#4f8cff;--danger:#ff5a5f;--ok:#3ddc84;
+  --tile:#1a1d24;--spin:#fff;--spin-track:#fff3;--press:1.3;--shadow:none;color-scheme:dark}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 [hidden]{display:none!important}
 html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:16px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;overscroll-behavior:none}
 body{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 input,select{-webkit-user-select:auto;user-select:auto}
 button{font:inherit;color:inherit;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:10px 14px;cursor:pointer;touch-action:manipulation}
-button:active{filter:brightness(1.3)}
+button:active{filter:brightness(var(--press))}
 button:disabled{opacity:.4}
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
 button.danger{color:var(--danger)}
@@ -39,25 +49,25 @@ svg.i{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2;stroke
 .top-actions button{padding:8px 10px}
 .tabs{display:flex;gap:6px;padding:6px calc(var(--sr) + 16px) 10px calc(var(--sl) + 16px)}
 .tab{flex:1;background:none;border:1px solid var(--line);color:var(--muted);padding:8px}
-.tab.active{background:var(--panel2);color:var(--text);border-color:#3a4150}
+.tab.active{background:var(--panel2);color:var(--text);border-color:var(--line2);font-weight:600}
 .tab span{color:var(--muted);font-size:13px}
 main{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:0 calc(var(--sr) + 12px) 20px calc(var(--sl) + 12px)}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:10px}
-.tile{position:relative;padding:0;aspect-ratio:3/4;overflow:hidden;border-radius:10px;background:#fff1;border:2px solid transparent}
-.tile img{width:100%;height:100%;object-fit:contain;display:block;background:#1a1d24}
+.tile{position:relative;padding:0;aspect-ratio:3/4;overflow:hidden;border-radius:10px;background:var(--tile);border:2px solid transparent;box-shadow:var(--shadow)}
+.tile img{width:100%;height:100%;object-fit:contain;display:block;background:var(--tile)}
 .tile.sel{border-color:var(--accent)}
 .tile .badge{position:absolute;left:4px;bottom:4px;font-size:11px;background:#000a;padding:1px 6px;border-radius:6px;color:#ddd}
 .tile .check{position:absolute;right:5px;top:5px;width:26px;height:26px;border-radius:50%;border:2px solid #fff;background:#0006;font-size:13px;font-weight:700;display:flex;align-items:center;justify-content:center}
 .tile.sel .check{background:var(--accent);border-color:var(--accent)}
 .tile .err{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--danger);font-size:13px;padding:8px;text-align:center}
-.spin{width:28px;height:28px;border:3px solid #fff3;border-top-color:#fff;border-radius:50%;animation:sp 0.8s linear infinite;margin:auto}
+.spin{width:28px;height:28px;border:3px solid var(--spin-track);border-top-color:var(--spin);border-radius:50%;animation:sp 0.8s linear infinite;margin:auto}
 .tile .spin{position:absolute;inset:0}
 @keyframes sp{to{transform:rotate(360deg)}}
 .empty{color:var(--muted);text-align:center;padding:48px 24px}
 .empty b{color:var(--text);display:block;font-size:18px;margin-bottom:6px}
 .docs{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
-.docs li button{width:100%;display:flex;gap:12px;align-items:center;text-align:left;background:var(--panel)}
-.docs .ic{width:40px;height:48px;border-radius:6px;background:#e9edf5;color:#c33;font-size:11px;font-weight:800;display:flex;align-items:flex-end;justify-content:center;padding-bottom:6px;flex:none}
+.docs li button{width:100%;display:flex;gap:12px;align-items:center;text-align:left;background:var(--panel);box-shadow:var(--shadow)}
+.docs .ic{width:40px;height:48px;border-radius:6px;background:#fff;border:1px solid var(--line);color:#c33;font-size:11px;font-weight:800;display:flex;align-items:flex-end;justify-content:center;padding-bottom:6px;flex:none}
 .docs .nm{font-weight:600;word-break:break-word}
 .docs .meta{color:var(--muted);font-size:13px}
 .bottom{padding:8px calc(var(--sr) + 16px) calc(var(--sb) + 10px) calc(var(--sl) + 16px);border-top:1px solid var(--line);background:var(--panel)}
@@ -67,6 +77,8 @@ main{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:0 calc(var(
 .scan-btn{width:68px;height:68px;border-radius:50%;background:var(--accent);border:4px solid #fff3;display:flex;align-items:center;justify-content:center;padding:0}
 .scan-btn svg{width:30px;height:30px}
 .view{position:fixed;inset:0;z-index:10;background:#000;display:flex;flex-direction:column}
+#camera{color:#fff;color-scheme:dark}
+#camera button{color:#fff}
 #video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
 #overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 #flash{position:absolute;inset:0;background:#fff;opacity:0;pointer-events:none;transition:opacity .25s}
@@ -86,13 +98,13 @@ main{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:0 calc(var(
 .cam-thumb{width:56px;height:56px;padding:0;border-radius:10px;overflow:hidden;position:relative;background:#0008;border-color:#fff4}
 .cam-thumb img{width:100%;height:100%;object-fit:cover;display:block}
 .cam-thumb span{position:absolute;right:-1px;top:-1px;background:var(--accent);font-size:12px;font-weight:700;min-width:22px;height:22px;border-radius:11px;display:flex;align-items:center;justify-content:center;padding:0 5px}
-#editor{background:#0b0c0f}
+#editor{background:var(--bg2)}
 .ed-top{display:flex;align-items:center;justify-content:space-between;padding:calc(var(--st) + 8px) calc(var(--sr) + 12px) 8px calc(var(--sl) + 12px)}
 .ed-top span{font-weight:600}
 #stage{flex:1;position:relative;overflow:hidden;touch-action:none;margin:0 calc(var(--sr) + 6px) 0 calc(var(--sl) + 6px)}
 #edImg{position:absolute}
 #edSvg{position:absolute;overflow:visible}
-#edPrev{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#0b0c0f}
+#edPrev{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:var(--bg2)}
 #loupe{position:absolute;width:120px;height:120px;border-radius:50%;border:3px solid #fff;box-shadow:0 2px 10px #000;pointer-events:none;top:8px}
 .busy{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#0007}
 .ed-tools{padding:10px calc(var(--sr) + 12px) calc(var(--sb) + 12px) calc(var(--sl) + 12px);display:flex;flex-direction:column;gap:10px}
@@ -103,7 +115,8 @@ main{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:0 calc(var(
 .ed-row button{flex:none;font-size:14px;padding:8px 12px}
 .ed-row button.on{border-color:var(--accent);color:var(--accent)}
 dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:16px;padding:18px;width:min(460px,calc(100vw - 24px));max-height:calc(100vh - 40px)}
-dialog::backdrop{background:#000a}
+dialog::backdrop{background:#0008}
+dialog{box-shadow:0 10px 40px #0003}
 dialog h2{margin:0 0 12px;font-size:19px}
 dialog label{display:block;margin:10px 0;font-size:14px;color:var(--muted)}
 dialog input[type=text],dialog select{display:block;width:100%;margin-top:4px;font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px}
@@ -124,6 +137,8 @@ dialog .help a{color:var(--accent)}
 #toast.show{opacity:1;transform:translateX(-50%)}
 .busy-overlay{position:fixed;inset:0;z-index:50;background:#000b;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px}
 .busy-overlay .spin{margin:0}
+.busy .spin,.busy-overlay .spin{border-color:#fff3;border-top-color:#fff}
+.busy-overlay{color:#fff}
 </style>
 <script type="module" src="app.js"></script>
 </head>
@@ -232,6 +247,7 @@ dialog .help a{color:var(--accent)}
 
 <dialog id="setDlg">
   <h2>Settings</h2>
+  <label>Appearance<select id="setTheme"><option value="light">Light</option><option value="dark">Dark</option><option value="system">Match system</option></select></label>
   <label>Default capture style<select id="setMode"><option value="scan">B&amp;W scan (black text, white paper)</option><option value="color">Color (cropped)</option><option value="original">Original photo (uncropped)</option></select></label>
   <label class="chk"><input id="setAuto" type="checkbox">Auto-capture when the document is steady</label>
   <label>Default PDF page size<select id="setSize"><option value="a4">A4</option><option value="letter">US Letter</option><option value="fit">Same as image</option></select></label>

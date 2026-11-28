@@ -7,10 +7,19 @@ const MODES = { scan: 'B&W', color: 'Color', original: 'Original' };
 const MODE_LABEL = { scan: 'B&W scan', color: 'Color', original: 'Original' };
 const SETTINGS_KEY = 'docscan.settings';
 const settings = Object.assign(
-  { mode: 'scan', pageSize: 'a4', quality: 0.85, driveClientId: '', autoCapture: false },
+  { theme: 'light', mode: 'scan', pageSize: 'a4', quality: 0.85, driveClientId: '', autoCapture: false },
   safeJSON(localStorage.getItem(SETTINGS_KEY)),
 );
 const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+
+// ---------- theme (light by default; index.html applies it before first paint too) ----------
+const darkQuery = matchMedia('(prefers-color-scheme: dark)');
+function applyTheme() {
+  const dark = settings.theme === 'dark' || (settings.theme === 'system' && darkQuery.matches);
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  document.querySelector('meta[name=theme-color]')?.setAttribute('content', dark ? '#0f1115' : '#ffffff');
+}
+darkQuery.addEventListener?.('change', () => { if (settings.theme === 'system') applyTheme(); });
 
 const state = { pages: [], docs: [], selecting: false, selected: [], tab: 'pages', view: 'home' };
 const thumbUrls = new Map();
@@ -493,7 +502,7 @@ function drawEditor() {
   const pts = ed.quad.map((p) => [p.x * r.w, p.y * r.h]);
   const poly = pts.map((p) => p.join(',')).join(' ');
   edSvg.innerHTML =
-    `<path d="M-2000,-2000H${r.w + 2000}V${r.h + 2000}H-2000Z M${pts.map((p) => p.join(',')).join(' L')}Z" fill="rgba(0,0,0,.5)" fill-rule="evenodd"/>` +
+    `<path d="M0,0H${r.w}V${r.h}H0Z M${pts.map((p) => p.join(',')).join(' L')}Z" fill="rgba(0,0,0,.5)" fill-rule="evenodd"/>` +
     `<polygon points="${poly}" fill="rgba(79,140,255,.12)" stroke="#4f8cff" stroke-width="2.5" stroke-linejoin="round"/>` +
     pts.map(([x, y], i) => `<circle cx="${x}" cy="${y}" r="${ed.drag === i ? 14 : 11}" fill="rgba(79,140,255,.35)" stroke="#fff" stroke-width="2.5"/>`).join('');
 }
@@ -693,6 +702,7 @@ async function saveToDevice() {
 
 // ---------- settings ----------
 async function openSettings() {
+  $('#setTheme').value = settings.theme;
   $('#setMode').value = settings.mode;
   $('#setAuto').checked = settings.autoCapture;
   $('#setSize').value = settings.pageSize;
@@ -709,12 +719,14 @@ async function openSettings() {
   } catch { $('#setStorage').textContent = ''; }
 }
 function readSettings() {
+  settings.theme = $('#setTheme').value;
   settings.mode = $('#setMode').value;
   settings.autoCapture = $('#setAuto').checked;
   settings.pageSize = $('#setSize').value;
   settings.quality = +$('#setQ').value;
   settings.driveClientId = $('#setDrive').value.trim();
   saveSettings();
+  applyTheme();
 }
 
 // ---------- wire up ----------
@@ -877,6 +889,7 @@ function bind() {
 
   // settings
   $('#btnSettings').addEventListener('click', openSettings);
+  $('#setTheme').addEventListener('change', () => { settings.theme = $('#setTheme').value; saveSettings(); applyTheme(); });
   $('#setQ').addEventListener('input', () => { $('#setQv').textContent = Math.round($('#setQ').value * 100) + '%'; });
   $('#setClose').addEventListener('click', () => { readSettings(); $('#setDlg').close(); });
   $('#setDlg').addEventListener('close', readSettings);
@@ -884,6 +897,7 @@ function bind() {
 
 async function init() {
   history.replaceState({ view: 'home' }, '');
+  applyTheme();
   bind();
   renderHome();
   try {
