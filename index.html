@@ -26,11 +26,12 @@ document.querySelector('meta[name=theme-color]').content=d?'#0f1115':'#ffffff'})
 <style>
 :root{--bg:#ffffff;--bg2:#eef0f4;--panel:#f6f7f9;--panel2:#eef1f5;--line:#dde2ea;--line2:#c4cbd6;--text:#151922;--muted:#5d6676;--accent:#2f6bff;--danger:#e5484d;--ok:#1fa463;
   --tile:#eef0f4;--spin:#2f6bff;--spin-track:#2f6bff33;--press:.93;--shadow:0 1px 2px #0000000f;
-  --st:env(safe-area-inset-top,0px);--sb:env(safe-area-inset-bottom,0px);--sl:env(safe-area-inset-left,0px);--sr:env(safe-area-inset-right,0px);color-scheme:light}
+  --st:env(safe-area-inset-top,0px);--hdr-gap:8px;--sb:env(safe-area-inset-bottom,0px);--sl:env(safe-area-inset-left,0px);--sr:env(safe-area-inset-right,0px);color-scheme:light}
 :root[data-theme=dark]{--bg:#0f1115;--bg2:#0b0c0f;--panel:#181b22;--panel2:#20242d;--line:#2a2f3a;--line2:#3a4150;--text:#e8eaf0;--muted:#9aa3b2;--accent:#4f8cff;--danger:#ff5a5f;--ok:#3ddc84;
   --tile:#1a1d24;--spin:#fff;--spin-track:#fff3;--press:1.3;--shadow:none;color-scheme:dark}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 [hidden]{display:none!important}
+@supports (top:env(safe-area-inset-top)){@media (display-mode:standalone){:root{--hdr-gap:22px}}}
 html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:16px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;overscroll-behavior:none}
 body{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 input,select{-webkit-user-select:auto;user-select:auto}
@@ -43,7 +44,8 @@ button.ghost{background:none;border-color:transparent}
 button.sm{padding:6px 12px}
 svg.i{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle}
 #app{display:flex;flex-direction:column;height:100%}
-.top{display:flex;align-items:center;justify-content:space-between;padding:calc(var(--st) + 8px) calc(var(--sr) + 12px) 4px calc(var(--sl) + 16px)}
+.statusfill{position:fixed;left:0;right:0;top:0;height:var(--st);background:var(--bg);z-index:5;pointer-events:none}
+.top{position:relative;z-index:6;background:var(--bg);display:flex;align-items:center;justify-content:space-between;padding:calc(var(--st) + var(--hdr-gap)) calc(var(--sr) + 12px) 6px calc(var(--sl) + 16px)}
 .top h1{font-size:22px;margin:0;font-weight:700;letter-spacing:.2px}
 .top-actions{display:flex;gap:6px;align-items:center}
 .top-actions button{padding:8px 10px}
@@ -99,7 +101,19 @@ main{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:0 calc(var(
 .cam-thumb img{width:100%;height:100%;object-fit:cover;display:block}
 .cam-thumb span{position:absolute;right:-1px;top:-1px;background:var(--accent);font-size:12px;font-weight:700;min-width:22px;height:22px;border-radius:11px;display:flex;align-items:center;justify-content:center;padding:0 5px}
 #editor{background:var(--bg2)}
-.ed-top{display:flex;align-items:center;justify-content:space-between;padding:calc(var(--st) + 8px) calc(var(--sr) + 12px) 8px calc(var(--sl) + 12px)}
+#viewer{color:#fff;color-scheme:dark}
+#viewer button{color:#fff}
+#vwStage{position:absolute;inset:0;overflow:hidden;touch-action:none}
+#vwImg{position:absolute;left:0;top:0;transform-origin:0 0;max-width:none;-webkit-user-select:none;user-select:none;-webkit-user-drag:none;background:#fff;will-change:transform}
+#vwImg.anim{transition:transform .22s ease-out}
+.vw-top{position:absolute;left:0;right:0;top:0;display:flex;gap:8px;align-items:center;padding:calc(var(--st) + 10px) calc(var(--sr) + 12px) 14px calc(var(--sl) + 12px);background:linear-gradient(#000b,#0000);transition:opacity .2s}
+.vw-title{flex:1;display:flex;flex-direction:column;align-items:center;font-size:15px;line-height:1.2}
+.vw-title span{font-size:12px;color:#ccd}
+.vw-hint{position:absolute;left:0;right:0;bottom:calc(var(--sb) + 16px);text-align:center;font-size:13px;color:#ddd;text-shadow:0 1px 3px #000;transition:opacity .2s;pointer-events:none}
+#viewer.bare .vw-top,#viewer.bare .vw-hint{opacity:0;pointer-events:none}
+.banner{width:100%;margin:0 0 10px;text-align:left;background:#fff4d6;color:#6b4e00;border-color:#f0d58a;font-size:14px}
+:root[data-theme=dark] .banner{background:#3a3214;color:#f3dc8e;border-color:#5c4f1f}
+.ed-top{display:flex;align-items:center;justify-content:space-between;padding:calc(var(--st) + var(--hdr-gap)) calc(var(--sr) + 12px) 8px calc(var(--sl) + 12px)}
 .ed-top span{font-weight:600}
 #stage{flex:1;position:relative;overflow:hidden;touch-action:none;margin:0 calc(var(--sr) + 6px) 0 calc(var(--sl) + 6px)}
 #edImg{position:absolute}
@@ -143,6 +157,7 @@ dialog .help a{color:var(--accent)}
 <script type="module" src="app.js"></script>
 </head>
 <body>
+<div class="statusfill"></div>
 <div id="app">
   <header class="top">
     <h1>DocScan</h1>
@@ -156,6 +171,7 @@ dialog .help a{color:var(--accent)}
     <button class="tab" data-tab="pdfs" role="tab">PDFs <span id="cntDocs"></span></button>
   </nav>
   <main id="home">
+    <button id="folderBanner" class="banner" hidden></button>
     <div id="grid" class="grid"></div>
     <div id="emptyPages" class="empty" hidden><b>No scans yet</b>Tap the blue button to scan a document, or import photos. Everything is saved on this device.</div>
     <ul id="docs" class="docs" hidden></ul>
@@ -194,6 +210,17 @@ dialog .help a{color:var(--accent)}
     <button id="camShutter" class="shutter" aria-label="Capture"></button>
     <button id="camDone" class="pill strong">Done</button>
   </div>
+</section>
+
+<section id="viewer" class="view" hidden>
+  <div id="vwStage"><img id="vwImg" alt="" draggable="false"></div>
+  <div class="vw-top">
+    <button id="vwClose" class="round" aria-label="Close"><svg class="i" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg></button>
+    <div class="vw-title"><b id="vwCount"></b><span id="vwStyle"></span></div>
+    <button id="vwShare" class="round" aria-label="Share or save image"><svg class="i" viewBox="0 0 24 24"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8M16 6l-4-4-4 4M12 2v13"/></svg></button>
+    <button id="vwEdit" class="pill strong">Edit</button>
+  </div>
+  <div class="vw-hint">Pinch or double-tap to zoom · swipe for next</div>
 </section>
 
 <section id="editor" class="view" hidden>
@@ -254,6 +281,14 @@ dialog .help a{color:var(--accent)}
   <label>Image quality: <span id="setQv"></span><input id="setQ" type="range" min="0.5" max="0.95" step="0.05"></label>
   <label>Google Drive OAuth Client ID (optional)<input id="setDrive" type="text" placeholder="xxxx.apps.googleusercontent.com" autocomplete="off" spellcheck="false"></label>
   <p class="help">Needed only for the direct “Upload to Google Drive” button. Without it, use <i>Share / export</i> and pick the Google Drive app. See the README for how to create one.</p>
+  <label>Where photos are saved</label>
+  <p class="help" id="setWhere"></p>
+  <div class="stack" id="folderCtl">
+    <button id="setFolder"><svg class="i" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg><span>Choose folder…</span></button>
+    <button id="setFolderOff" class="danger">Stop copying to this folder</button>
+    <label class="chk"><input id="setOrig" type="checkbox">Also copy the original (uncropped) photos</label>
+  </div>
+  <div class="stack"><button id="setExportAll"><svg class="i" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg><span>Export all photos…</span></button></div>
   <label>Storage</label>
   <p class="help" id="setStorage">…</p>
   <div class="actions"><button id="setClose" class="primary">Done</button></div>

@@ -65,9 +65,12 @@ function setView(name) {
   state.view = name;
   if (prev === 'camera') stopCamera();
   if (prev === 'editor') closeEditor();
+  if (prev === 'viewer' && name !== 'editor') closeViewer();
   $('#camera').hidden = name !== 'camera';
   $('#editor').hidden = name !== 'editor';
+  $('#viewer').hidden = name !== 'viewer';
   if (name === 'camera') startCamera();
+  if (name === 'viewer' && prev === 'editor') showViewerPage(vw.idx, true);
 }
 
 // ---------- image processing pipeline ----------
@@ -168,6 +171,7 @@ async function processPage(page) {
     await db.put('blobs', r.out, page.id + '/out');
     Object.assign(page, { thumb: r.thumb, outW: r.outW, outH: r.outH, pending: false, error: undefined });
     await db.put('pages', page);
+    await copyToFolder(page, r.out, orig);
   } finally { done(); }
 }
 
@@ -700,6 +704,298 @@ async function saveToDevice() {
   toast('Downloading ' + name);
 }
 
+// ---------- photo viewer: pinch / double-tap / wheel zoom, pan, swipe between photos ----------
+const vw = { idx: 0, url: null, blob: null, w: 1, h: 1, s: 1, tx: 0, ty: 0, fit: 1, ptrs: new Map(), g: null, lastTap: null, tapTimer: 0, token: 0 };
+const vwStage = $('#vwStage'), vwImg = $('#vwImg');
+const viewablePages = () => state.pages.filter((p) => !p.pending && !p.error && p.outW);
+
+async function openViewer(id) {
+  const i = viewablePages().findIndex((p) => p.id === id);
+  if (i < 0) return;
+  $('#viewer').classList.remove('bare');
+  openView('viewer');
+  await showViewerPage(i);
+}
+function closeViewer() {
+  vw.token++;
+  if (vw.url) URL.revokeObjectURL(vw.url);
+  vw.url = vw.blob = null;
+  vwImg.removeAttribute('src');
+}
+async function showViewerPage(i, refresh) {
+  const list = viewablePages();
+  if (!list.length) { closeView(); return; }
+  i = Math.max(0, Math.min(list.length - 1, i));
+  const p = list[i];
+  const token = ++vw.token;
+  vw.idx = i;
+  $('#vwCount').textContent = `${i + 1} / ${list.length}`;
+  $('#vwStyle').textContent = MODE_LABEL[p.mode];
+  vw.w = p.outW; vw.h = p.outH;
+  vwImg.style.width = vw.w + 'px';
+  vwImg.style.height = vw.h + 'px';
+  if (!refresh || !vw.url) vwImg.src = thumbUrl(p); // instant low-res, replaced by the full image below
+  fitViewer();
+  const blob = await db.get('blobs', p.id + '/out');
+  if (token !== vw.token || !blob) return;
+  const url = URL.createObjectURL(blob);
+  const im = new Image();
+  im.src = url;
+  await im.decode().catch(() => {});
+  if (token !== vw.token) { URL.revokeObjectURL(url); return; }
+  if (vw.url) URL.revokeObjectURL(vw.url);
+  vw.url = url; vw.blob = blob;
+  vwImg.src = url;
+}
+function applyViewer(anim) {
+  vwImg.classList.toggle('anim', !!anim);
+  vwImg.style.transform = `translate(${vw.tx}px,${vw.ty}px) scale(${vw.s})`;
+}
+function fitViewer(anim) {
+  const sw = vwStage.clientWidth, sh = vwStage.clientHeight;
+  vw.fit = Math.min(sw / vw.w, sh / vw.h);
+  vw.s = vw.fit;
+  vw.tx = (sw - vw.w * vw.s) / 2;
+  vw.ty = (sh - vw.h * vw.s) / 2;
+  applyViewer(anim);
+}
+const maxScale = () => Math.max(vw.fit * 6, 2);
+function zoomAt(s, cx, cy, anim) {
+  s = Math.max(vw.fit, Math.min(maxScale(), s));
+  const ix = (cx - vw.tx) / vw.s, iy = (cy - vw.ty) / vw.s;
+  vw.s = s; vw.tx = cx - ix * s; vw.ty = cy - iy * s;
+  clampViewer();
+  applyViewer(anim);
+}
+function clampViewer() {
+  const sw = vwStage.clientWidth, sh = vwStage.clientHeight, W = vw.w * vw.s, H = vw.h * vw.s;
+  vw.tx = W <= sw ? (sw - W) / 2 : Math.min(0, Math.max(sw - W, vw.tx));
+  vw.ty = H <= sh ? (sh - H) / 2 : Math.min(0, Math.max(sh - H, vw.ty));
+}
+function bindViewerGestures() {
+  const local = (e) => { const r = vwStage.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+  const snapshot = () => {
+    const pts = [...vw.ptrs.values()];
+    const c = { x: pts.reduce((a, p) => a + p.x, 0) / pts.length, y: pts.reduce((a, p) => a + p.y, 0) / pts.length };
+    const d = pts.length > 1 ? Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) : 0;
+    return { c, d, n: pts.length };
+  };
+  const begin = (moved) => {
+    const { c, d, n } = snapshot();
+    vw.g = { c0: c, d0: d, n, s0: vw.s, tx0: vw.tx, ty0: vw.ty, moved: !!moved, t: performance.now() };
+  };
+  vwStage.addEventListener('pointerdown', (e) => {
+    vwStage.setPointerCapture(e.pointerId);
+    vw.ptrs.set(e.pointerId, local(e));
+    begin(vw.g && vw.ptrs.size > 1);
+  });
+  vwStage.addEventListener('pointermove', (e) => {
+    if (!vw.ptrs.has(e.pointerId) || !vw.g) return;
+    vw.ptrs.set(e.pointerId, local(e));
+    const g = vw.g, { c, d, n } = snapshot();
+    if (Math.hypot(c.x - g.c0.x, c.y - g.c0.y) > 8 || n > 1) g.moved = true;
+    if (n > 1 && g.d0) {
+      const s = Math.max(vw.fit * 0.7, Math.min(maxScale(), (g.s0 * d) / g.d0));
+      const ix = (g.c0.x - g.tx0) / g.s0, iy = (g.c0.y - g.ty0) / g.s0;
+      vw.s = s; vw.tx = c.x - ix * s; vw.ty = c.y - iy * s;
+    } else if (vw.s > vw.fit * 1.01) {
+      vw.tx = g.tx0 + (c.x - g.c0.x);
+      vw.ty = g.ty0 + (c.y - g.c0.y);
+    } else {
+      vw.tx = g.tx0 + (c.x - g.c0.x); // swipe preview
+    }
+    applyViewer();
+  });
+  const end = (e) => {
+    if (!vw.ptrs.has(e.pointerId)) return;
+    const p = local(e);
+    vw.ptrs.delete(e.pointerId);
+    const g = vw.g;
+    if (vw.ptrs.size) { begin(true); return; } // pinch → pan with remaining finger
+    vw.g = null;
+    if (!g) return;
+    if (!g.moved && g.n === 1 && performance.now() - g.t < 350) { onTap(p); return; }
+    if (vw.s <= vw.fit * 1.01 && g.n === 1) {
+      const dx = p.x - g.c0.x;
+      const list = viewablePages();
+      if (dx < -60 && vw.idx < list.length - 1) { showViewerPage(vw.idx + 1); return; }
+      if (dx > 60 && vw.idx > 0) { showViewerPage(vw.idx - 1); return; }
+      fitViewer(true);
+      return;
+    }
+    if (vw.s < vw.fit) { fitViewer(true); return; }
+    clampViewer();
+    applyViewer(true);
+  };
+  vwStage.addEventListener('pointerup', end);
+  vwStage.addEventListener('pointercancel', end);
+  vwStage.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const p = local(e);
+    zoomAt(vw.s * Math.exp(-e.deltaY * 0.002), p.x, p.y);
+  }, { passive: false });
+  window.addEventListener('keydown', (e) => {
+    if (state.view !== 'viewer') return;
+    if (e.key === 'ArrowRight') showViewerPage(vw.idx + 1);
+    else if (e.key === 'ArrowLeft') showViewerPage(vw.idx - 1);
+    else if (e.key === 'Escape') closeView();
+  });
+  window.addEventListener('resize', () => { if (state.view === 'viewer') fitViewer(); });
+  function onTap(p) {
+    const now = performance.now();
+    if (vw.lastTap && now - vw.lastTap.t < 300 && Math.hypot(p.x - vw.lastTap.x, p.y - vw.lastTap.y) < 30) {
+      clearTimeout(vw.tapTimer);
+      vw.lastTap = null;
+      if (vw.s > vw.fit * 1.05) fitViewer(true);
+      else zoomAt(Math.max(vw.fit * 2.5, Math.min(1, maxScale())), p.x, p.y, true);
+      return;
+    }
+    vw.lastTap = { t: now, x: p.x, y: p.y };
+    clearTimeout(vw.tapTimer);
+    vw.tapTimer = setTimeout(() => $('#viewer').classList.toggle('bare'), 300);
+  }
+}
+async function shareViewerImage() {
+  const p = viewablePages()[vw.idx];
+  if (!p || !vw.blob) { toast('Image is still loading…'); return; }
+  const name = photoFileName(p);
+  if (canShareFile(new File([vw.blob], name, { type: 'image/jpeg' }))) await shareFile(vw.blob, name, 'image/jpeg');
+  else downloadBlob(vw.blob, name);
+}
+
+// ---------- where photos are saved ----------
+// Every photo (original + chosen style) always lives in the app's on-device storage (IndexedDB).
+// Where the browser allows it (Chrome/Edge: File System Access API), each photo is also written
+// as a JPEG into a folder the user picks. iOS Safari has no such API, so there we offer bulk export.
+const fsSupported = typeof window.showDirectoryPicker === 'function';
+const folder = { handle: null, ok: false };
+function photoFileName(p, suffix = '') {
+  const d = new Date(p.created), z = (v) => String(v).padStart(2, '0');
+  return `DocScan ${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}.${z(d.getMinutes())}.${z(d.getSeconds())} ${p.id.slice(-4)}${suffix}.jpg`;
+}
+async function loadFolder() {
+  if (!fsSupported) return;
+  try { folder.handle = (await db.get('blobs', 'settings/folder')) || null; } catch { folder.handle = null; }
+  if (folder.handle) {
+    try { folder.ok = (await folder.handle.queryPermission({ mode: 'readwrite' })) === 'granted'; } catch { folder.ok = false; }
+  }
+  renderFolderBanner();
+}
+async function chooseFolder() {
+  const h = await window.showDirectoryPicker({ id: 'docscan-photos', mode: 'readwrite', startIn: 'pictures' });
+  folder.handle = h;
+  folder.ok = true;
+  await db.put('blobs', h, 'settings/folder');
+  renderFolderBanner();
+  renderWhere();
+  await copyAllToFolder();
+}
+async function reconnectFolder() {
+  if (!folder.handle) return;
+  folder.ok = (await folder.handle.requestPermission({ mode: 'readwrite' })) === 'granted';
+  renderFolderBanner();
+  if (folder.ok) await copyAllToFolder();
+}
+async function forgetFolder() {
+  folder.handle = null;
+  folder.ok = false;
+  await db.del('blobs', 'settings/folder');
+  renderFolderBanner();
+  renderWhere();
+  toast('Photos stay in the app; new ones are no longer copied to a folder.');
+}
+async function writeFile(name, blob) {
+  const fh = await folder.handle.getFileHandle(name, { create: true });
+  const w = await fh.createWritable();
+  await w.write(blob);
+  await w.close();
+}
+async function copyToFolder(p, out, orig) {
+  if (!folder.handle || !folder.ok) return false;
+  try {
+    await writeFile(photoFileName(p), out);
+    if (settings.folderOriginals) {
+      orig = orig || (await db.get('blobs', p.id + '/orig'));
+      if (orig) await writeFile(photoFileName(p, ' original'), orig);
+    }
+    return true;
+  } catch (e) {
+    folder.ok = false;
+    renderFolderBanner();
+    toast('Could not write to the folder: ' + e.message);
+    return false;
+  }
+}
+async function copyAllToFolder() {
+  let n = 0;
+  for (const p of state.pages) {
+    if (p.pending || p.error) continue;
+    const out = await db.get('blobs', p.id + '/out');
+    if (out && (await copyToFolder(p, out))) n++;
+    else if (!folder.ok) break;
+  }
+  if (n) toast(`Saved ${n} photo${n === 1 ? '' : 's'} to “${folder.handle.name}”`);
+}
+function renderFolderBanner() {
+  const b = $('#folderBanner');
+  b.hidden = !(folder.handle && !folder.ok);
+  if (!b.hidden) b.textContent = `⚠︎ Tap to reconnect your photo folder “${folder.handle.name}” so new photos are copied there.`;
+}
+function renderWhere() {
+  const where = $('#setWhere');
+  let t = 'Every photo is saved automatically on this device inside DocScan (the original plus the style you chose), so it is there next time you open the app — even offline.';
+  if (fsSupported) {
+    t += folder.handle
+      ? ` A copy of each photo is also saved as a JPEG in the folder “${folder.handle.name}”${folder.ok ? '' : ' (needs reconnecting)'}. Browsers show only the folder name, not its full path.`
+      : ' You can also choose a folder on this device; every photo will then be saved there as a JPEG too.';
+  } else {
+    t += ' This browser does not let web apps save into a folder of your choice automatically, so the file path cannot be shown or changed here. To keep copies elsewhere, use “Export all photos…” and choose Save Images (Photos) or Save to Files (any folder).';
+  }
+  where.textContent = t;
+  $('#folderCtl').hidden = !fsSupported;
+  $('#setFolder span').textContent = folder.handle ? 'Change folder…' : 'Choose folder…';
+  $('#setFolderOff').hidden = !folder.handle;
+  $('#setOrig').closest('label').hidden = !folder.handle;
+}
+let exportReady = null;
+async function exportAll() {
+  const btn = $('#setExportAll span');
+  const pages = state.pages.filter((p) => !p.pending && !p.error).slice().reverse();
+  if (!pages.length) { toast('No photos to export yet.'); return; }
+  if (fsSupported && !exportReady) {
+    // Desktop: write everything into a folder the user picks right now.
+    const h = await window.showDirectoryPicker({ id: 'docscan-export', mode: 'readwrite', startIn: 'pictures' });
+    let n = 0;
+    for (const p of pages) {
+      const out = await db.get('blobs', p.id + '/out');
+      if (!out) continue;
+      const fh = await h.getFileHandle(photoFileName(p), { create: true });
+      const w = await fh.createWritable(); await w.write(out); await w.close(); n++;
+    }
+    toast(`Exported ${n} photos to “${h.name}”`);
+    return;
+  }
+  if (!exportReady) {
+    // Share sheets must open straight from a tap, so load the files first, then ask for a second tap.
+    btn.textContent = 'Preparing…';
+    const files = [];
+    for (const p of pages) {
+      const out = await db.get('blobs', p.id + '/out');
+      if (out) files.push(new File([out], photoFileName(p), { type: 'image/jpeg' }));
+    }
+    exportReady = files;
+    if (navigator.canShare?.({ files })) { btn.textContent = `Tap to share ${files.length} photos`; return; }
+  }
+  const files = exportReady;
+  exportReady = null;
+  btn.textContent = 'Export all photos…';
+  if (navigator.canShare?.({ files })) {
+    try { await navigator.share({ files }); } catch (e) { if (e.name !== 'AbortError') throw e; }
+  } else {
+    for (const f of files) downloadBlob(f, f.name);
+  }
+}
+
 // ---------- settings ----------
 async function openSettings() {
   $('#setTheme').value = settings.theme;
@@ -710,6 +1006,10 @@ async function openSettings() {
   $('#setQv').textContent = Math.round(settings.quality * 100) + '%';
   $('#setDrive').value = settings.driveClientId;
   $('#setStorage').textContent = '…';
+  $('#setOrig').checked = !!settings.folderOriginals;
+  exportReady = null;
+  $('#setExportAll span').textContent = 'Export all photos…';
+  renderWhere();
   $('#setDlg').showModal();
   try {
     const est = await navigator.storage?.estimate?.();
@@ -725,6 +1025,7 @@ function readSettings() {
   settings.pageSize = $('#setSize').value;
   settings.quality = +$('#setQ').value;
   settings.driveClientId = $('#setDrive').value.trim();
+  settings.folderOriginals = $('#setOrig').checked;
   saveSettings();
   applyTheme();
 }
@@ -763,7 +1064,10 @@ function bind() {
       const i = state.selected.indexOf(id);
       if (i >= 0) state.selected.splice(i, 1); else state.selected.push(id);
       renderHome();
-    } else openEditor(id).catch((err) => toast(err.message));
+    } else {
+      const p = state.pages.find((x) => x.id === id);
+      (p && !p.pending && !p.error ? openViewer(id) : openEditor(id)).catch((err) => toast(err.message));
+    }
   });
   $('#docs').addEventListener('click', (e) => {
     const b = e.target.closest('button');
@@ -824,6 +1128,7 @@ function bind() {
       Object.assign(page, { mode: ed.mode, rotation: ed.rotation, quad: ed.quad.map((p) => ({ ...p })), thumb: r.thumb, outW: r.outW, outH: r.outH });
       await db.put('pages', page);
       updateTile(page);
+      copyToFolder(page, r.out);
       closeView();
     } catch (e) { toast('Could not save: ' + e.message); }
   });
@@ -839,8 +1144,8 @@ function bind() {
   $('#edDelete').addEventListener('click', async () => {
     if (!ed.page || !confirm('Delete this photo from the device? This cannot be undone.')) return;
     const id = ed.page.id;
-    closeView();
     await removePages([id]);
+    closeView();
   });
 
   // pdf dialogs
@@ -893,6 +1198,16 @@ function bind() {
   $('#setQ').addEventListener('input', () => { $('#setQv').textContent = Math.round($('#setQ').value * 100) + '%'; });
   $('#setClose').addEventListener('click', () => { readSettings(); $('#setDlg').close(); });
   $('#setDlg').addEventListener('close', readSettings);
+  $('#setFolder').addEventListener('click', () => chooseFolder().catch((e) => { if (e.name !== 'AbortError') toast(e.message); }));
+  $('#setFolderOff').addEventListener('click', () => forgetFolder());
+  $('#setExportAll').addEventListener('click', () => exportAll().catch((e) => toast(e.message)));
+  $('#folderBanner').addEventListener('click', () => reconnectFolder().catch((e) => toast(e.message)));
+
+  // viewer
+  $('#vwClose').addEventListener('click', closeView);
+  $('#vwEdit').addEventListener('click', () => { const p = viewablePages()[vw.idx]; if (p) openEditor(p.id).catch((e) => toast(e.message)); });
+  $('#vwShare').addEventListener('click', () => shareViewerImage().catch((e) => toast(e.message)));
+  bindViewerGestures();
 }
 
 async function init() {
@@ -909,6 +1224,7 @@ async function init() {
     toast('Could not open storage: ' + (e.message || e), 5000);
   }
   renderHome();
+  loadFolder();
   for (const p of state.pages) {
     if (p.pending) enqueue(() => processPage(p)).catch((e) => { p.error = e.message; }).finally(() => updateTile(p));
   }
