@@ -65,11 +65,17 @@ main{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:0 calc(var(
 .tile .err{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--danger);font-size:13px;padding:8px;text-align:center}
 .spin{width:28px;height:28px;border:3px solid var(--spin-track);border-top-color:var(--spin);border-radius:50%;animation:sp 0.8s linear infinite;margin:auto}
 .tile .spin{position:absolute;inset:0}
+.tile .redo{position:absolute;inset:0;background:#fff8;display:flex}
 @keyframes sp{to{transform:rotate(360deg)}}
 .empty{color:var(--muted);text-align:center;padding:48px 24px}
 .empty b{color:var(--text);display:block;font-size:18px;margin-bottom:6px}
 .docs{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
-.docs li button{width:100%;display:flex;gap:12px;align-items:center;text-align:left;background:var(--panel);box-shadow:var(--shadow)}
+.docs li{display:flex;align-items:stretch;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);overflow:hidden}
+.docs li .open{flex:1;min-width:0;display:flex;gap:12px;align-items:center;text-align:left;background:none;border:none;border-radius:0}
+.docs li .more{flex:none;width:52px;background:none;border:none;border-left:1px solid var(--line);border-radius:0;color:var(--muted);display:flex;align-items:center;justify-content:center;padding:0}
+.menu{position:fixed;inset:auto;margin:0;padding:6px;min-width:210px;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:14px;box-shadow:0 10px 30px #0003}
+.menu button{display:flex;gap:12px;align-items:center;width:100%;background:none;border:none;border-radius:10px;padding:12px;text-align:left}
+.menu button:active{background:var(--panel2)}
 .docs .ic{width:40px;height:48px;border-radius:6px;background:#fff;border:1px solid var(--line);color:#c33;font-size:11px;font-weight:800;display:flex;align-items:flex-end;justify-content:center;padding-bottom:6px;flex:none}
 .docs .nm{font-weight:600;word-break:break-word}
 .docs .meta{color:var(--muted);font-size:13px}
@@ -110,6 +116,7 @@ main{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:0 calc(var(
 .vw-top{position:absolute;left:0;right:0;top:0;display:flex;gap:8px;align-items:center;padding:calc(var(--st) + 10px) calc(var(--sr) + 12px) 14px calc(var(--sl) + 12px);background:linear-gradient(#000b,#0000);transition:opacity .2s}
 .vw-title{flex:1;display:flex;flex-direction:column;align-items:center;font-size:15px;line-height:1.2}
 .vw-title span{font-size:12px;color:#ccd}
+.vw-title b{max-width:52vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .vw-hint{position:absolute;left:0;right:0;bottom:calc(var(--sb) + 16px);text-align:center;font-size:13px;color:#ddd;text-shadow:0 1px 3px #000;transition:opacity .2s;pointer-events:none}
 #viewer.bare .vw-top,#viewer.bare .vw-hint{opacity:0;pointer-events:none}
 .banner{width:100%;margin:0 0 10px;text-align:left;background:#fff4d6;color:#6b4e00;border-color:#f0d58a;font-size:14px}
@@ -220,6 +227,7 @@ dialog .help a{color:var(--accent)}
     <div class="vw-title"><b id="vwCount"></b><span id="vwStyle"></span></div>
     <button id="vwShare" class="round" aria-label="Share or save image"><svg class="i" viewBox="0 0 24 24"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8M16 6l-4-4-4 4M12 2v13"/></svg></button>
     <button id="vwEdit" class="pill strong">Edit</button>
+    <button id="vwMore" class="round" aria-label="More actions" hidden><svg class="i" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg></button>
   </div>
   <div class="vw-hint">Pinch or double-tap to zoom · swipe for next</div>
 </section>
@@ -259,28 +267,6 @@ dialog .help a{color:var(--accent)}
   <div class="actions"><button id="pdfCancel">Cancel</button><button id="pdfGo" class="primary">Create PDF</button></div>
 </dialog>
 
-<dialog id="expDlg">
-  <h2 id="expName"></h2>
-  <div class="help" id="expInfo"></div>
-  <div class="stack">
-    <button id="expSave"><svg class="i" viewBox="0 0 24 24"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8M16 6l-4-4-4 4M12 2v13"/></svg><span>Save or share…</span></button>
-    <button id="expDrive"><svg class="i" viewBox="0 0 24 24"><path d="M8 3h8l6 10-4 7H6l-4-7z M8 3l6 10M16 3l-6 10M2 13h20"/></svg><span>Upload to Google Drive</span></button>
-    <button id="expOpen"><svg class="i" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg><span>Open</span></button>
-    <button id="expRename"><svg class="i" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg><span>Rename</span></button>
-    <button id="expDelete" class="danger"><svg class="i" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg><span>Delete PDF</span></button>
-  </div>
-  <div class="actions"><button id="expClose" class="primary">Done</button></div>
-</dialog>
-
-<dialog id="driveDlg">
-  <h2>Connect Google Drive</h2>
-  <p class="help">To upload straight into a Drive folder you choose, DocScan needs a Google Cloud <b>OAuth Client ID</b> and <b>API key</b> that you create once (free, about 5 minutes — steps in the README). They stay on this device.</p>
-  <label>OAuth Client ID<input id="drvClient" type="text" placeholder="1234567890-abc.apps.googleusercontent.com" autocomplete="off" spellcheck="false"></label>
-  <label>API key<input id="drvKey" type="text" placeholder="AIza…" autocomplete="off" spellcheck="false"></label>
-  <p class="help"><a href="https://github.com/eaglesky/docscan#optional-direct-google-drive-upload" target="_blank" rel="noopener">How to create them</a>. No setup? Use <b>Save or share…</b> and pick the Google Drive app — it also lets you choose the folder.</p>
-  <div class="actions"><button id="drvCancel">Cancel</button><button id="drvShare">Use Drive app</button><button id="drvSave" class="primary">Save</button></div>
-</dialog>
-
 <dialog id="setDlg">
   <h2>Settings</h2>
   <label>Appearance<select id="setTheme"><option value="light">Light</option><option value="dark">Dark</option><option value="system">Match system</option></select></label>
@@ -288,9 +274,6 @@ dialog .help a{color:var(--accent)}
   <label class="chk"><input id="setAuto" type="checkbox">Auto-capture when the document is steady</label>
   <label>Default PDF page size<select id="setSize"><option value="a4">A4</option><option value="letter">US Letter</option><option value="fit">Same as image</option></select></label>
   <label>Image quality: <span id="setQv"></span><input id="setQ" type="range" min="0.5" max="0.95" step="0.05"></label>
-  <label>Google Drive OAuth Client ID<input id="setDrive" type="text" placeholder="1234567890-abc.apps.googleusercontent.com" autocomplete="off" spellcheck="false"></label>
-  <label>Google API key (for the Drive folder picker)<input id="setDriveKey" type="text" placeholder="AIza…" autocomplete="off" spellcheck="false"></label>
-  <p class="help">Needed only for “Upload to Google Drive”. Without them, use <i>Save or share…</i> and pick the Google Drive app. <a href="https://github.com/eaglesky/docscan#optional-direct-google-drive-upload" target="_blank" rel="noopener">How to get them</a></p>
   <label>Where photos are saved</label>
   <p class="help" id="setWhere"></p>
   <div class="stack" id="folderCtl">
@@ -304,6 +287,11 @@ dialog .help a{color:var(--accent)}
   <div class="actions"><button id="setClose" class="primary">Done</button></div>
 </dialog>
 
+<div id="docMenu" class="menu" popover="auto">
+  <button data-a="share"><svg class="i" viewBox="0 0 24 24"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8M16 6l-4-4-4 4M12 2v13"/></svg>Save or share…</button>
+  <button data-a="rename"><svg class="i" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>Rename</button>
+  <button data-a="delete" class="danger"><svg class="i" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>Delete</button>
+</div>
 <div id="toast" role="status" popover="manual"></div>
 <div id="busy" class="busy-overlay" hidden><div class="spin"></div><div id="busyText"></div></div>
 </body>

@@ -76,3 +76,18 @@ function pdfDate() {
   const d = new Date(), p = (v) => String(v).padStart(2, '0');
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
+
+// Read back the page images of a PDF made by buildPdf (one JPEG per page, in page order).
+export async function extractPdfImages(blob) {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const text = new TextDecoder('latin1').decode(bytes); // 1 char per byte, so indices match
+  const re = /\/Subtype \/Image \/Width (\d+) \/Height (\d+)[^>]*?\/Length (\d+) >>\nstream\n/g;
+  const out = [];
+  let m;
+  while ((m = re.exec(text))) {
+    const start = m.index + m[0].length, len = +m[3];
+    out.push({ w: +m[1], h: +m[2], blob: new Blob([bytes.subarray(start, start + len)], { type: 'image/jpeg' }) });
+    re.lastIndex = start + len;
+  }
+  return out;
+}

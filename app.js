@@ -7,7 +7,7 @@ const MODES = { scan: 'B&W', color: 'Color', original: 'Original' };
 const MODE_LABEL = { scan: 'B&W scan', color: 'Color', original: 'Original' };
 const SETTINGS_KEY = 'docscan.settings';
 const settings = Object.assign(
-  { theme: 'light', mode: 'scan', pageSize: 'a4', quality: 0.85, driveClientId: '', driveApiKey: '', autoCapture: false },
+  { theme: 'light', mode: 'scan', pageSize: 'a4', quality: 0.85, autoCapture: false },
   safeJSON(localStorage.getItem(SETTINGS_KEY)),
 );
 const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
@@ -159,6 +159,55 @@ async function renderOutput(page, img) {
   return { out, thumb, outW: r.w, outH: r.h };
 }
 
+// A ~1600px copy of the original, so the editor opens instantly instead of decoding 12 MP.
+async function makePreview(img) {
+  const s = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight));
+  const c = newCanvas(Math.round(img.naturalWidth * s), Math.round(img.naturalHeight * s));
+  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+  const b = await toBlob(c, 'image/jpeg', 0.85);
+  c.width = c.height = 0;
+  return b;
+}
+async function getPreview(page) {
+  let prev = await db.get('blobs', page.id + '/prev');
+  if (prev) return prev;
+  const orig = await db.get('blobs', page.id + '/orig'); // older photos: build it once
+  const { img, done } = await loadImage(orig);
+  try { prev = await makePreview(img); } finally { done(); }
+  await db.put('blobs', prev, page.id + '/prev');
+  return prev;
+}
+const prevCache = new Map();
+function prefetchEditor(id) {
+  const p = state.pages.find((x) => x.id === id);
+  if (!p || prevCache.has(id)) return;
+  const pr = getPreview(p).catch(() => null);
+  prevCache.set(id, pr);
+  if (prevCache.size > 6) prevCache.delete(prevCache.keys().next().value);
+}
+
+// Re-render a page in the background after an edit; the old image stays visible meanwhile.
+function rerenderPage(page, ready) {
+  page.rendering = true;
+  updateTile(page);
+  return enqueue(async () => {
+    let r = ready;
+    if (!r) {
+      const orig = await db.get('blobs', page.id + '/orig');
+      const { img, done } = await loadImage(orig);
+      try { r = await renderOutput(page, img); } finally { done(); }
+    }
+    await db.put('blobs', r.out, page.id + '/out');
+    Object.assign(page, { thumb: r.thumb, outW: r.outW, outH: r.outH, rendering: false });
+    await db.put('pages', page);
+    copyToFolder(page, r.out);
+  }).catch((e) => { page.rendering = false; toast('Could not update photo: ' + e.message); })
+    .finally(() => {
+      updateTile(page);
+      if (state.view === 'viewer' && vw.kind === 'photos' && viewerItems()[vw.idx]?.id === page.id) showViewerPage(vw.idx, true);
+    });
+}
+
 let chain = Promise.resolve();
 function enqueue(fn) { const p = chain.then(fn); chain = p.catch(() => {}); return p; }
 
@@ -176,6 +225,7 @@ async function processPage(page) {
     page.h = img.naturalHeight;
     const r = await renderOutput(page, img);
     await db.put('blobs', r.out, page.id + '/out');
+    await db.put('blobs', await makePreview(img), page.id + '/prev');
     Object.assign(page, { thumb: r.thumb, outW: r.outW, outH: r.outH, pending: false, error: undefined });
     await db.put('pages', page);
     await copyToFolder(page, r.out, orig);
@@ -205,12 +255,14 @@ function requestPersist() {
 
 async function removePages(ids) {
   const set = new Set(ids);
+  const gone = state.pages.filter((p) => set.has(p.id));
   state.pages = state.pages.filter((p) => !set.has(p.id));
   state.selected = state.selected.filter((id) => !set.has(id));
   for (const id of ids) { const e = thumbUrls.get(id); if (e) URL.revokeObjectURL(e.url); thumbUrls.delete(id); }
   await db.delMany('pages', ids);
-  await db.delMany('blobs', ids.flatMap((id) => [id + '/orig', id + '/out']));
+  await db.delMany('blobs', ids.flatMap((id) => [id + '/orig', id + '/out', id + '/prev']));
   renderHome();
+  removeFromFolder(gone);
 }
 
 // ---------- home screen ----------
@@ -231,6 +283,7 @@ function tileEl(p) {
   const idx = state.selected.indexOf(p.id);
   if (idx >= 0) b.classList.add('sel');
   let inner = p.thumb ? `<img src="${thumbUrl(p)}" alt="" decoding="async">` : p.error ? `<div class="err">Failed – tap to retry</div>` : '<div class="spin"></div>';
+  if (p.rendering && p.thumb) inner += '<div class="redo"><div class="spin"></div></div>';
   inner += `<span class="badge">${MODES[p.mode] || ''}</span>`;
   if (state.selecting) inner += `<span class="check">${idx >= 0 ? idx + 1 : ''}</span>`;
   b.innerHTML = inner;
@@ -263,12 +316,11 @@ function renderHome() {
 function renderDocs() {
   $('#docs').replaceChildren(...state.docs.map((d) => {
     const li = document.createElement('li');
-    const b = document.createElement('button');
-    b.dataset.id = d.id;
-    b.innerHTML = `<span class="ic">PDF</span><span><div class="nm"></div><div class="meta"></div></span>`;
-    b.querySelector('.nm').textContent = d.name;
-    b.querySelector('.meta').textContent = `${d.pages} page${d.pages === 1 ? '' : 's'} · ${fmtSize(d.size)} · ${fmtDate(d.created)}`;
-    li.append(b);
+    li.dataset.id = d.id;
+    li.innerHTML = `<button class="open"><span class="ic">PDF</span><span><div class="nm"></div><div class="meta"></div></span></button>` +
+      `<button class="more" aria-label="More actions for this PDF"><svg class="i" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg></button>`;
+    li.querySelector('.nm').textContent = d.name;
+    li.querySelector('.meta').textContent = `${d.pages} page${d.pages === 1 ? '' : 's'} · ${fmtSize(d.size)} · ${fmtDate(d.created)}`;
     return li;
   }));
 }
@@ -471,19 +523,26 @@ async function openEditor(id) {
     return;
   }
   if (page.pending) { toast('Still processing…'); return; }
-  const orig = await db.get('blobs', id + '/orig');
-  if (!orig) { toast('Original photo is missing.'); return; }
   Object.assign(ed, {
-    page, orig, out: null, cache: null, previewOn: false,
+    page, orig: null, out: null, cache: null, previewOn: false,
     quad: (page.quad || FULL).map((p) => ({ ...p })),
     mode: page.mode, rotation: page.rotation || 0,
   });
-  ed.url = URL.createObjectURL(orig);
+  // Show the editor immediately; the small preview image fills in a moment later.
+  edImg.removeAttribute('src');
+  edSvg.innerHTML = '';
+  openView('editor');
+  updateEditorUI();
+  const pending = prevCache.get(id) || getPreview(page);
+  prevCache.delete(id);
+  let prev = await pending;
+  if (!prev) prev = await getPreview(page);
+  if (ed.page !== page) return;
+  ed.url = URL.createObjectURL(prev);
   edImg.src = ed.url;
   await edImg.decode().catch(() => {});
-  openView('editor');
+  if (ed.page !== page) return;
   layoutEditor();
-  updateEditorUI();
   db.get('blobs', id + '/out').then((b) => { if (ed.page === page) ed.out = b; });
 }
 function closeEditor() {
@@ -533,6 +592,7 @@ async function editorRender() {
   if (ed.cache?.key === key) return ed.cache.result;
   $('#edBusy').hidden = false;
   try {
+    ed.orig ||= await db.get('blobs', ed.page.id + '/orig');
     const { img, done } = await loadImage(ed.orig);
     try {
       const result = await renderOutput({ ...ed.page, quad: ed.quad, mode: ed.mode, rotation: ed.rotation }, img);
@@ -651,23 +711,13 @@ async function createPdf() {
     state.tab = 'pdfs';
     setSelecting(false);
     busy();
-    openExport(doc, pdf);
+    openDoc(doc, pdf);
   } catch (e) {
     busy();
     toast('Could not create PDF: ' + (e.message || e), 4000);
   }
 }
 
-const exp = { doc: null, blob: null };
-async function openExport(doc, blob) {
-  exp.doc = doc;
-  exp.blob = blob || (await db.get('blobs', doc.id + '/pdf'));
-  if (!exp.blob) { toast('PDF data is missing.'); return; }
-  $('#expName').textContent = doc.name;
-  $('#expInfo').textContent = `${doc.pages} page${doc.pages === 1 ? '' : 's'} · ${fmtSize(doc.size)} · saved in the app`;
-  if (settings.driveClientId && navigator.onLine) import('./drive.js').then((d) => d.preload()).catch(() => {});
-  $('#expDlg').showModal();
-}
 function canShareFile(file) { try { return !!navigator.canShare?.({ files: [file] }); } catch { return false; } }
 const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 
@@ -682,13 +732,12 @@ function downloadBlob(blob, name) {
 }
 async function shareFile(blob, name, type) {
   const file = new File([blob], name, { type });
-  try { await navigator.share({ files: [file], title: name }); return true; } catch (e) {
+  try { await navigator.share({ files: [file] }); return true; } catch (e) {
     if (e.name === 'AbortError') return false;
     throw e;
   }
 }
-async function saveToDevice() {
-  const { doc, blob } = exp;
+async function saveDoc(doc, blob) {
   const name = fileName(doc.name);
   if (window.showSaveFilePicker) {
     try {
@@ -709,39 +758,112 @@ async function saveToDevice() {
   toast('Downloading ' + name);
 }
 
+// ---------- PDF ⋯ menu: save/share, rename, delete ----------
+const menu = { doc: null, blob: null };
+async function openDocMenu(doc, anchor, blob) {
+  // Load the file first so "Save or share…" can open the share sheet directly from the tap.
+  menu.doc = doc;
+  menu.blob = blob || (await db.get('blobs', doc.id + '/pdf'));
+  const m = $('#docMenu');
+  const r = anchor.getBoundingClientRect();
+  m.style.right = Math.max(8, window.innerWidth - r.right) + 'px';
+  m.style.left = 'auto';
+  m.showPopover();
+  const h = m.offsetHeight;
+  const below = r.bottom + 6 + h < window.innerHeight - 8;
+  m.style.top = (below ? r.bottom + 6 : Math.max(8, r.top - 6 - h)) + 'px';
+}
+async function docAction(a) {
+  const { doc, blob } = menu;
+  $('#docMenu').hidePopover();
+  if (!doc) return;
+  if (a === 'share') {
+    if (!blob) { toast('PDF data is missing.'); return; }
+    await saveDoc(doc, blob).catch((e) => toast(e.message));
+  } else if (a === 'rename') {
+    const n = prompt('PDF name', doc.name);
+    if (!n || !n.trim()) return;
+    doc.name = n.trim();
+    await db.put('docs', doc);
+    if (state.view === 'viewer' && vw.doc === doc) $('#vwCount').textContent = doc.name;
+    renderHome();
+  } else if (a === 'delete') {
+    if (!confirm(`Delete “${doc.name}” from DocScan and this device? This cannot be undone. (The photos stay in the app.)`)) return;
+    state.docs = state.docs.filter((d) => d.id !== doc.id);
+    await db.del('docs', doc.id);
+    await db.del('blobs', doc.id + '/pdf');
+    if (state.view === 'viewer' && vw.doc === doc) closeView();
+    renderHome();
+    toast(`Deleted “${doc.name}”`);
+  }
+}
+
 // ---------- photo viewer: pinch / double-tap / wheel zoom, pan, swipe between photos ----------
-const vw = { idx: 0, url: null, blob: null, w: 1, h: 1, s: 1, tx: 0, ty: 0, fit: 1, ptrs: new Map(), g: null, lastTap: null, tapTimer: 0, token: 0 };
+const vw = { kind: 'photos', doc: null, docBlob: null, pdfItems: null, idx: 0, url: null, blob: null, w: 1, h: 1, s: 1, tx: 0, ty: 0, fit: 1, ptrs: new Map(), g: null, lastTap: null, tapTimer: 0, token: 0 };
 const vwStage = $('#vwStage'), vwImg = $('#vwImg');
 const viewablePages = () => state.pages.filter((p) => !p.pending && !p.error && p.outW);
 
+function viewerItems() {
+  if (vw.kind === 'pdf') return vw.pdfItems || [];
+  return viewablePages().map((p) => ({ id: p.id, w: p.outW, h: p.outH, thumb: thumbUrl(p), sub: MODE_LABEL[p.mode], load: () => db.get('blobs', p.id + '/out') }));
+}
+function setViewerKind(kind) {
+  vw.kind = kind;
+  $('#vwEdit').hidden = kind !== 'photos';
+  $('#vwMore').hidden = kind !== 'pdf';
+  $('#viewer').classList.remove('bare');
+  $('.vw-hint').textContent = kind === 'pdf' ? 'Pinch or double-tap to zoom · swipe for next page' : 'Pinch or double-tap to zoom · swipe for next';
+}
 async function openViewer(id) {
   const i = viewablePages().findIndex((p) => p.id === id);
   if (i < 0) return;
-  $('#viewer').classList.remove('bare');
+  setViewerKind('photos');
+  vw.doc = vw.docBlob = vw.pdfItems = null;
   openView('viewer');
   await showViewerPage(i);
+  prefetchEditor(id);
+}
+// Open a PDF for reading right away: its pages are the JPEGs embedded in the file.
+async function openDoc(doc, blob) {
+  blob = blob || (await db.get('blobs', doc.id + '/pdf'));
+  if (!blob) { toast('PDF data is missing.'); return; }
+  const { extractPdfImages } = await import('./pdf.js');
+  const pages = await extractPdfImages(blob);
+  if (!pages.length) { toast('Could not read this PDF.'); return; }
+  setViewerKind('pdf');
+  vw.doc = doc;
+  vw.docBlob = blob;
+  vw.pdfItems = pages.map((pg, i) => ({ id: doc.id + ':' + i, w: pg.w, h: pg.h, thumb: '', sub: '', load: async () => pg.blob }));
+  if (state.view !== 'viewer') openView('viewer');
+  await showViewerPage(0);
 }
 function closeViewer() {
   vw.token++;
   if (vw.url) URL.revokeObjectURL(vw.url);
   vw.url = vw.blob = null;
+  vw.pdfItems = vw.docBlob = vw.doc = null;
   vwImg.removeAttribute('src');
 }
 async function showViewerPage(i, refresh) {
-  const list = viewablePages();
+  const list = viewerItems();
   if (!list.length) { closeView(); return; }
   i = Math.max(0, Math.min(list.length - 1, i));
   const p = list[i];
   const token = ++vw.token;
   vw.idx = i;
-  $('#vwCount').textContent = `${i + 1} / ${list.length}`;
-  $('#vwStyle').textContent = MODE_LABEL[p.mode];
-  vw.w = p.outW; vw.h = p.outH;
+  if (vw.kind === 'pdf') {
+    $('#vwCount').textContent = vw.doc.name;
+    $('#vwStyle').textContent = `Page ${i + 1} of ${list.length}`;
+  } else {
+    $('#vwCount').textContent = `${i + 1} / ${list.length}`;
+    $('#vwStyle').textContent = p.sub;
+  }
+  vw.w = p.w; vw.h = p.h;
   vwImg.style.width = vw.w + 'px';
   vwImg.style.height = vw.h + 'px';
-  if (!refresh || !vw.url) vwImg.src = thumbUrl(p); // instant low-res, replaced by the full image below
+  if (!refresh || !vw.url) { if (p.thumb) vwImg.src = p.thumb; else vwImg.removeAttribute('src'); } // instant low-res first
   fitViewer();
-  const blob = await db.get('blobs', p.id + '/out');
+  const blob = await p.load();
   if (token !== vw.token || !blob) return;
   const url = URL.createObjectURL(blob);
   const im = new Image();
@@ -822,7 +944,7 @@ function bindViewerGestures() {
     if (!g.moved && g.n === 1 && performance.now() - g.t < 350) { onTap(p); return; }
     if (vw.s <= vw.fit * 1.01 && g.n === 1) {
       const dx = p.x - g.c0.x;
-      const list = viewablePages();
+      const list = viewerItems();
       if (dx < -60 && vw.idx < list.length - 1) { showViewerPage(vw.idx + 1); return; }
       if (dx > 60 && vw.idx > 0) { showViewerPage(vw.idx - 1); return; }
       fitViewer(true);
@@ -861,7 +983,7 @@ function bindViewerGestures() {
   }
 }
 async function shareViewerImage() {
-  const p = viewablePages()[vw.idx];
+  const p = viewablePages().find((x) => x.id === viewerItems()[vw.idx]?.id);
   if (!p || !vw.blob) { toast('Image is still loading…'); return; }
   const name = photoFileName(p);
   if (canShareFile(new File([vw.blob], name, { type: 'image/jpeg' }))) await shareFile(vw.blob, name, 'image/jpeg');
@@ -929,6 +1051,14 @@ async function copyToFolder(p, out, orig) {
     renderFolderBanner();
     toast('Could not write to the folder: ' + e.message);
     return false;
+  }
+}
+async function removeFromFolder(pages) {
+  if (!folder.handle || !folder.ok) return;
+  for (const p of pages) {
+    for (const name of [photoFileName(p), photoFileName(p, ' original')]) {
+      try { await folder.handle.removeEntry(name); } catch { /* not there */ }
+    }
   }
 }
 async function copyAllToFolder() {
@@ -1001,41 +1131,6 @@ async function exportAll() {
   }
 }
 
-// ---------- Google Drive upload with folder picker ----------
-let driveBusy = false;
-async function uploadToDrive() {
-  if (!settings.driveClientId || !/\.apps\.googleusercontent\.com$/.test(settings.driveClientId)) {
-    $('#drvClient').value = settings.driveClientId;
-    $('#drvKey').value = settings.driveApiKey;
-    $('#driveDlg').showModal();
-    return;
-  }
-  if (!navigator.onLine) { toast('You are offline. Connect to the internet to upload to Google Drive.', 4000); return; }
-  if (driveBusy) return;
-  driveBusy = true;
-  const label = $('#expDrive span');
-  const old = label.textContent;
-  label.textContent = 'Connecting to Google…';
-  const { blob, doc } = exp;
-  try {
-    const drive = await import('./drive.js');
-    const r = await drive.pickFolderAndUpload(blob, fileName(doc.name), {
-      clientId: settings.driveClientId,
-      apiKey: settings.driveApiKey,
-      beforePicker: () => $('#expDlg').close(), // the picker can't sit above a modal dialog
-      onUploading: (f) => busy(`Uploading to “${f.name}”…`),
-    });
-    busy();
-    if (r) toast(`Uploaded “${r.file.name}” to Google Drive › ${r.folder.name}`, 4500);
-  } catch (e) {
-    busy();
-    if (!e.quiet) toast(e.message, 6000);
-  } finally {
-    driveBusy = false;
-    label.textContent = old;
-  }
-}
-
 // ---------- settings ----------
 async function openSettings() {
   $('#setTheme').value = settings.theme;
@@ -1044,8 +1139,6 @@ async function openSettings() {
   $('#setSize').value = settings.pageSize;
   $('#setQ').value = settings.quality;
   $('#setQv').textContent = Math.round(settings.quality * 100) + '%';
-  $('#setDrive').value = settings.driveClientId;
-  $('#setDriveKey').value = settings.driveApiKey || '';
   $('#setStorage').textContent = '…';
   $('#setOrig').checked = !!settings.folderOriginals;
   exportReady = null;
@@ -1065,8 +1158,6 @@ function readSettings() {
   settings.autoCapture = $('#setAuto').checked;
   settings.pageSize = $('#setSize').value;
   settings.quality = +$('#setQ').value;
-  settings.driveClientId = $('#setDrive').value.trim();
-  settings.driveApiKey = $('#setDriveKey').value.trim();
   settings.folderOriginals = $('#setOrig').checked;
   saveSettings();
   applyTheme();
@@ -1113,8 +1204,15 @@ function bind() {
   });
   $('#docs').addEventListener('click', (e) => {
     const b = e.target.closest('button');
-    const doc = b && state.docs.find((d) => d.id === b.dataset.id);
-    if (doc) openExport(doc).catch((err) => toast(err.message));
+    const li = b?.closest('li');
+    const doc = li && state.docs.find((d) => d.id === li.dataset.id);
+    if (!doc) return;
+    if (b.classList.contains('more')) openDocMenu(doc, b).catch((err) => toast(err.message));
+    else openDoc(doc).catch((err) => toast(err.message));
+  });
+  $('#docMenu').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-a]');
+    if (b) docAction(b.dataset.a);
   });
 
   // camera
@@ -1150,7 +1248,7 @@ function bind() {
   }));
   $('#edAuto').addEventListener('click', async () => {
     let q = ed.page.detected;
-    if (!q) { const { img, done } = await loadImage(ed.orig); try { q = detectOnImage(img); } finally { done(); } }
+    if (!q && edImg.naturalWidth) q = detectOnImage(edImg); // the preview is plenty for edge detection
     if (!q) { toast('No document edges found – drag the corners manually.'); return; }
     ed.quad = q.map((p) => ({ ...p }));
     drawEditor();
@@ -1164,15 +1262,12 @@ function bind() {
     if (!page) return;
     const unchanged = page.mode === ed.mode && (page.rotation || 0) === ed.rotation && JSON.stringify(page.quad || FULL) === JSON.stringify(ed.quad);
     if (unchanged) { closeView(); return; }
-    try {
-      const r = await editorRender();
-      await db.put('blobs', r.out, page.id + '/out');
-      Object.assign(page, { mode: ed.mode, rotation: ed.rotation, quad: ed.quad.map((p) => ({ ...p })), thumb: r.thumb, outW: r.outW, outH: r.outH });
-      await db.put('pages', page);
-      updateTile(page);
-      copyToFolder(page, r.out);
-      closeView();
-    } catch (e) { toast('Could not save: ' + e.message); }
+    // Save instantly; the full-resolution image is rebuilt in the background.
+    const ready = ed.cache?.key === editKey() ? ed.cache.result : null;
+    Object.assign(page, { mode: ed.mode, rotation: ed.rotation, quad: ed.quad.map((p) => ({ ...p })), rendering: true });
+    try { await db.put('pages', page); } catch (e) { toast('Could not save: ' + e.message); return; }
+    closeView();
+    rerenderPage(page, ready);
   });
   $('#edShare').addEventListener('click', async () => {
     const blob = ed.cache?.key === editKey() ? ed.cache.result.out : ed.out;
@@ -1193,46 +1288,6 @@ function bind() {
   // pdf dialogs
   $('#pdfCancel').addEventListener('click', () => $('#pdfDlg').close());
   $('#pdfGo').addEventListener('click', createPdf);
-  $('#expClose').addEventListener('click', () => { $('#expDlg').close(); renderHome(); });
-  $('#expSave').addEventListener('click', () => saveToDevice().catch((e) => toast(e.message)));
-  $('#expOpen').addEventListener('click', () => {
-    const url = URL.createObjectURL(exp.blob);
-    const w = window.open(url, '_blank');
-    if (!w) location.href = url;
-    setTimeout(() => URL.revokeObjectURL(url), 120000);
-  });
-  $('#expDrive').addEventListener('click', () => uploadToDrive());
-  $('#drvCancel').addEventListener('click', () => $('#driveDlg').close());
-  $('#drvShare').addEventListener('click', () => {
-    $('#driveDlg').close();
-    shareFile(exp.blob, fileName(exp.doc.name), 'application/pdf').catch((e) => toast(e.message));
-  });
-  $('#drvSave').addEventListener('click', () => {
-    settings.driveClientId = $('#drvClient').value.trim();
-    settings.driveApiKey = $('#drvKey').value.trim();
-    saveSettings();
-    $('#driveDlg').close();
-    if (!settings.driveClientId) return;
-    import('./drive.js').then((d) => d.preload()).then(() => toast('Google Drive is set up. Tap “Upload to Google Drive” again.', 4000))
-      .catch((e) => toast(e.message, 5000));
-  });
-  $('#expRename').addEventListener('click', async () => {
-    const n = prompt('PDF name', exp.doc.name);
-    if (!n || !n.trim()) return;
-    exp.doc.name = n.trim();
-    await db.put('docs', exp.doc);
-    $('#expName').textContent = exp.doc.name;
-    renderHome();
-  });
-  $('#expDelete').addEventListener('click', async () => {
-    if (!confirm(`Delete “${exp.doc.name}”? The photos stay in the app.`)) return;
-    const id = exp.doc.id;
-    state.docs = state.docs.filter((d) => d.id !== id);
-    await db.del('docs', id);
-    await db.del('blobs', id + '/pdf');
-    $('#expDlg').close();
-    renderHome();
-  });
 
   // settings
   $('#btnSettings').addEventListener('click', openSettings);
@@ -1247,8 +1302,12 @@ function bind() {
 
   // viewer
   $('#vwClose').addEventListener('click', closeView);
-  $('#vwEdit').addEventListener('click', () => { const p = viewablePages()[vw.idx]; if (p) openEditor(p.id).catch((e) => toast(e.message)); });
-  $('#vwShare').addEventListener('click', () => shareViewerImage().catch((e) => toast(e.message)));
+  $('#vwEdit').addEventListener('click', () => { const it = viewerItems()[vw.idx]; if (it) openEditor(it.id).catch((e) => toast(e.message)); });
+  $('#vwShare').addEventListener('click', () => {
+    if (vw.kind === 'pdf') { if (vw.docBlob) saveDoc(vw.doc, vw.docBlob).catch((e) => toast(e.message)); }
+    else shareViewerImage().catch((e) => toast(e.message));
+  });
+  $('#vwMore').addEventListener('click', (e) => { if (vw.doc) openDocMenu(vw.doc, e.currentTarget, vw.docBlob).catch((err) => toast(err.message)); });
   bindViewerGestures();
 }
 
@@ -1269,6 +1328,7 @@ async function init() {
   loadFolder();
   for (const p of state.pages) {
     if (p.pending) enqueue(() => processPage(p)).catch((e) => { p.error = e.message; }).finally(() => updateTile(p));
+    else if (p.rendering) rerenderPage(p);
   }
   const devHost = /^(localhost|127\.0\.0\.1)$/.test(location.hostname) && !location.search.includes('sw');
   if ('serviceWorker' in navigator && location.protocol !== 'file:' && !devHost) {
