@@ -7,7 +7,7 @@ const MODES = { scan: 'B&W', color: 'Color', original: 'Original' };
 const MODE_LABEL = { scan: 'B&W scan', color: 'Color', original: 'Original' };
 const SETTINGS_KEY = 'docscan.settings';
 const settings = Object.assign(
-  { theme: 'light', mode: 'scan', pageSize: 'a4', quality: 0.85, driveClientId: '', autoCapture: false },
+  { theme: 'light', mode: 'scan', pageSize: 'a4', quality: 0.85, driveClientId: '', driveApiKey: '', autoCapture: false },
   safeJSON(localStorage.getItem(SETTINGS_KEY)),
 );
 const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
@@ -35,9 +35,16 @@ let toastTimer;
 function toast(msg, ms = 2600) {
   const t = $('#toast');
   t.textContent = msg;
-  t.classList.add('show');
+  if (t.showPopover) {
+    // Re-open so it sits above any dialog that opened since (popovers live in the top layer).
+    try { if (t.matches(':popover-open')) t.hidePopover(); t.showPopover(); } catch { /* ignore */ }
+  }
+  requestAnimationFrame(() => t.classList.add('show'));
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove('show'), ms);
+  toastTimer = setTimeout(() => {
+    t.classList.remove('show');
+    toastTimer = setTimeout(() => { try { t.hidePopover?.(); } catch { /* ignore */ } }, 300);
+  }, ms);
 }
 function busy(text) {
   $('#busyText').textContent = text || '';
@@ -658,7 +665,6 @@ async function openExport(doc, blob) {
   if (!exp.blob) { toast('PDF data is missing.'); return; }
   $('#expName').textContent = doc.name;
   $('#expInfo').textContent = `${doc.pages} page${doc.pages === 1 ? '' : 's'} · ${fmtSize(doc.size)} · saved in the app`;
-  $('#expShare').hidden = !canShareFile(new File([exp.blob], 'x.pdf', { type: 'application/pdf' }));
   if (settings.driveClientId && navigator.onLine) import('./drive.js').then((d) => d.preload()).catch(() => {});
   $('#expDlg').showModal();
 }
@@ -694,9 +700,8 @@ async function saveToDevice() {
       return;
     } catch (e) { if (e.name === 'AbortError') return; }
   }
-  // iOS: the share sheet's "Save to Files" lets you choose any folder (iCloud Drive, On My iPhone, Google Drive…)
-  if (isIOS && canShareFile(new File([blob], name, { type: 'application/pdf' }))) {
-    toast('Choose “Save to Files” to pick a folder');
+  // Phones: the share sheet covers Save to Files (pick any folder), Google Drive, Mail, AirDrop…
+  if (canShareFile(new File([blob], name, { type: 'application/pdf' }))) {
     await shareFile(blob, name, 'application/pdf');
     return;
   }
@@ -996,6 +1001,41 @@ async function exportAll() {
   }
 }
 
+// ---------- Google Drive upload with folder picker ----------
+let driveBusy = false;
+async function uploadToDrive() {
+  if (!settings.driveClientId || !/\.apps\.googleusercontent\.com$/.test(settings.driveClientId)) {
+    $('#drvClient').value = settings.driveClientId;
+    $('#drvKey').value = settings.driveApiKey;
+    $('#driveDlg').showModal();
+    return;
+  }
+  if (!navigator.onLine) { toast('You are offline. Connect to the internet to upload to Google Drive.', 4000); return; }
+  if (driveBusy) return;
+  driveBusy = true;
+  const label = $('#expDrive span');
+  const old = label.textContent;
+  label.textContent = 'Connecting to Google…';
+  const { blob, doc } = exp;
+  try {
+    const drive = await import('./drive.js');
+    const r = await drive.pickFolderAndUpload(blob, fileName(doc.name), {
+      clientId: settings.driveClientId,
+      apiKey: settings.driveApiKey,
+      beforePicker: () => $('#expDlg').close(), // the picker can't sit above a modal dialog
+      onUploading: (f) => busy(`Uploading to “${f.name}”…`),
+    });
+    busy();
+    if (r) toast(`Uploaded “${r.file.name}” to Google Drive › ${r.folder.name}`, 4500);
+  } catch (e) {
+    busy();
+    if (!e.quiet) toast(e.message, 6000);
+  } finally {
+    driveBusy = false;
+    label.textContent = old;
+  }
+}
+
 // ---------- settings ----------
 async function openSettings() {
   $('#setTheme').value = settings.theme;
@@ -1005,6 +1045,7 @@ async function openSettings() {
   $('#setQ').value = settings.quality;
   $('#setQv').textContent = Math.round(settings.quality * 100) + '%';
   $('#setDrive').value = settings.driveClientId;
+  $('#setDriveKey').value = settings.driveApiKey || '';
   $('#setStorage').textContent = '…';
   $('#setOrig').checked = !!settings.folderOriginals;
   exportReady = null;
@@ -1025,6 +1066,7 @@ function readSettings() {
   settings.pageSize = $('#setSize').value;
   settings.quality = +$('#setQ').value;
   settings.driveClientId = $('#setDrive').value.trim();
+  settings.driveApiKey = $('#setDriveKey').value.trim();
   settings.folderOriginals = $('#setOrig').checked;
   saveSettings();
   applyTheme();
@@ -1153,26 +1195,26 @@ function bind() {
   $('#pdfGo').addEventListener('click', createPdf);
   $('#expClose').addEventListener('click', () => { $('#expDlg').close(); renderHome(); });
   $('#expSave').addEventListener('click', () => saveToDevice().catch((e) => toast(e.message)));
-  $('#expShare').addEventListener('click', () => shareFile(exp.blob, fileName(exp.doc.name), 'application/pdf').catch((e) => toast(e.message)));
   $('#expOpen').addEventListener('click', () => {
     const url = URL.createObjectURL(exp.blob);
     const w = window.open(url, '_blank');
     if (!w) location.href = url;
     setTimeout(() => URL.revokeObjectURL(url), 120000);
   });
-  $('#expDrive').addEventListener('click', async () => {
-    if (!settings.driveClientId) {
-      toast('Add a Google OAuth Client ID in Settings first – or use Share and pick the Google Drive app.', 5000);
-      return;
-    }
-    const b = $('#expDrive span');
-    const label = b.textContent;
-    b.textContent = 'Uploading…';
-    try {
-      const drive = await import('./drive.js');
-      const r = await drive.upload(exp.blob, fileName(exp.doc.name), settings.driveClientId);
-      toast(`Uploaded to Google Drive › DocScan › ${r.name}`, 4000);
-    } catch (e) { toast(e.message, 5000); } finally { b.textContent = label; }
+  $('#expDrive').addEventListener('click', () => uploadToDrive());
+  $('#drvCancel').addEventListener('click', () => $('#driveDlg').close());
+  $('#drvShare').addEventListener('click', () => {
+    $('#driveDlg').close();
+    shareFile(exp.blob, fileName(exp.doc.name), 'application/pdf').catch((e) => toast(e.message));
+  });
+  $('#drvSave').addEventListener('click', () => {
+    settings.driveClientId = $('#drvClient').value.trim();
+    settings.driveApiKey = $('#drvKey').value.trim();
+    saveSettings();
+    $('#driveDlg').close();
+    if (!settings.driveClientId) return;
+    import('./drive.js').then((d) => d.preload()).then(() => toast('Google Drive is set up. Tap “Upload to Google Drive” again.', 4000))
+      .catch((e) => toast(e.message, 5000));
   });
   $('#expRename').addEventListener('click', async () => {
     const n = prompt('PDF name', exp.doc.name);
