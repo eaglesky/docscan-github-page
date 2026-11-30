@@ -7,7 +7,7 @@ const MODES = { scan: 'B&W', color: 'Color', original: 'Original' };
 const MODE_LABEL = { scan: 'B&W scan', color: 'Color', original: 'Original' };
 const SETTINGS_KEY = 'docscan.settings';
 const settings = Object.assign(
-  { theme: 'light', mode: 'scan', pageSize: 'a4', quality: 0.85, autoCapture: false },
+  { theme: 'light', mode: 'scan', pageSize: 'a4', quality: 0.85, autoCapture: false, reviewCorners: true },
   safeJSON(localStorage.getItem(SETTINGS_KEY)),
 );
 const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
@@ -46,6 +46,40 @@ function toast(msg, ms = 2600) {
     toastTimer = setTimeout(() => { try { t.hidePopover?.(); } catch { /* ignore */ } }, 300);
   }, ms);
 }
+// Dev timing overlay (?perf): how long each view takes from the tap to the frame that shows it.
+const PERF = /[?&]perf\b/.test(location.search);
+const perfT = new Map(), perfLog = [];
+function perfStart(name, t0 = performance.now()) { if (PERF) perfT.set(name, t0); }
+function perfEnd(name) {
+  if (!PERF || !perfT.has(name)) return;
+  const t0 = perfT.get(name);
+  perfT.delete(name);
+  requestAnimationFrame(() => requestAnimationFrame(() => { // after the frame is painted
+    perfLog.unshift(`${name}: ${Math.round(performance.now() - t0)} ms`);
+    perfLog.length = Math.min(perfLog.length, 8);
+    let el = $('#perf');
+    if (!el) {
+      el = document.createElement('pre');
+      el.id = 'perf';
+      el.style.cssText = 'position:fixed;right:4px;top:42%;z-index:99;margin:0;padding:4px 6px;font:11px/1.35 ui-monospace,monospace;background:#000c;color:#7f7;border-radius:6px;pointer-events:none';
+      document.body.append(el);
+    }
+    el.textContent = perfLog.join('\n');
+    console.log('[perf]', perfLog[0]);
+    // ?perf&bench: reload 10 times and show the median launch time.
+    if (name === 'Launch' && /[?&]bench\b/.test(location.search)) {
+      const runs = JSON.parse(sessionStorage.getItem('bench') || '[]');
+      runs.push(Math.round(performance.now() - t0));
+      sessionStorage.setItem('bench', JSON.stringify(runs));
+      if (runs.length < 10) setTimeout(() => location.reload(), 400);
+      else {
+        sessionStorage.removeItem('bench');
+        const s = runs.slice().sort((a, b) => a - b);
+        el.textContent = `Launch median ${s[5]} ms\n[${runs.join(', ')}]`;
+      }
+    }
+  }));
+}
 function busy(text) {
   $('#busyText').textContent = text || '';
   $('#busy').hidden = !text;
@@ -63,7 +97,7 @@ function defaultName() {
 function fileName(name) { return (name.replace(/[\\/:*?"<>|]+/g, '-').trim() || 'scan') + '.pdf'; }
 
 // ---------- views & history (so the Android/browser back button works) ----------
-function openView(name) { history.pushState({ view: name }, ''); setView(name); }
+function openView(name, replace) { history[replace ? 'replaceState' : 'pushState']({ view: name }, ''); setView(name); }
 function closeView() { if (history.state?.view && history.state.view !== 'home') history.back(); else setView('home'); }
 window.addEventListener('popstate', (e) => setView(e.state?.view || 'home'));
 function setView(name) {
@@ -72,12 +106,11 @@ function setView(name) {
   state.view = name;
   if (prev === 'camera') stopCamera();
   if (prev === 'editor') closeEditor();
-  if (prev === 'viewer' && name !== 'editor') closeViewer();
+  if (prev === 'viewer') closeViewer();
   $('#camera').hidden = name !== 'camera';
   $('#editor').hidden = name !== 'editor';
   $('#viewer').hidden = name !== 'viewer';
   if (name === 'camera') startCamera();
-  if (name === 'viewer' && prev === 'editor') showViewerPage(vw.idx, true);
 }
 
 // ---------- image processing pipeline ----------
@@ -137,10 +170,11 @@ function drawToData(src, sw, sh, maxSide) {
   c.width = c.height = 0;
   return d;
 }
-function detectOnImage(img) {
-  const d = drawToData(img, img.naturalWidth, img.naturalHeight, 480);
+function detectOn(src, w, h) {
+  const d = drawToData(src, w, h, 480);
   return detectDocument(d.data, d.width, d.height)?.quad || null;
 }
+const detectOnImage = (img) => detectOn(img, img.naturalWidth, img.naturalHeight);
 
 // Produce the output JPEG + thumbnail for a page with given settings.
 async function renderOutput(page, img) {
@@ -232,9 +266,10 @@ async function processPage(page) {
   } finally { done(); }
 }
 
-async function addPhoto(blob, hint) {
+async function addPhoto(blob, { hint, quad } = {}) {
   const page = { id: uid(), created: nextCreated(), mode: settings.mode, rotation: 0, pending: true };
-  if (hint) page.hint = hint;
+  if (quad) page.quad = quad; // corners the user confirmed: skip auto-detection
+  else if (hint) page.hint = hint;
   await db.put('blobs', blob, page.id + '/orig');
   await db.put('pages', page);
   state.pages.unshift(page);
@@ -343,14 +378,14 @@ async function startCamera() {
   $('#camThumbImg').hidden = true;
   updateCamButtons();
   $('#camMsg').hidden = true;
-  if (!navigator.mediaDevices?.getUserMedia) {
+  if (!navigator.mediaDevices?.getUserMedia && !/[?&]fakecam\b/.test(location.search)) {
     camError('Camera is not available in this browser. Use Import instead.');
     return;
   }
   if (cam.starting) return;
   cam.starting = true;
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({
+    const stream = /[?&]fakecam\b/.test(location.search) ? (await import('./tools/fakecam.js')).fakeCameraStream() : await navigator.mediaDevices.getUserMedia({
       audio: false,
       video: { facingMode: { ideal: 'environment' }, width: { ideal: 4096 }, height: { ideal: 3072 } },
     });
@@ -359,6 +394,7 @@ async function startCamera() {
     cam.track = stream.getVideoTracks()[0];
     video.srcObject = stream;
     await video.play().catch(() => {});
+    perfEnd('Camera');
     const caps = cam.track.getCapabilities?.() || {};
     $('#camTorch').hidden = !caps.torch;
     cam.imageCapture = null;
@@ -377,6 +413,7 @@ function stopCamera() {
   cam.stream?.getTracks().forEach((t) => t.stop());
   cam.stream = cam.track = cam.imageCapture = null;
   cam.torch = false;
+  exitReview();
   video.srcObject = null;
   const ids = cam.session.slice();
   cam.session = [];
@@ -390,7 +427,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 function loop() {
-  if (state.view !== 'camera' || !cam.stream) return;
+  if (state.view !== 'camera' || !cam.stream || cam.review) return;
   const vw = video.videoWidth, vh = video.videoHeight;
   if (vw && vh) {
     const s = 320 / Math.max(vw, vh);
@@ -422,11 +459,12 @@ function updateLiveQuad(q) {
     cam.autoLock = false;
   }
 }
-function videoRect() {
-  const cw = overlay.clientWidth, ch = overlay.clientHeight, vw = video.videoWidth, vh = video.videoHeight;
+function mediaRect(vw, vh) {
+  const cw = overlay.clientWidth, ch = overlay.clientHeight;
   const s = Math.min(cw / vw, ch / vh);
   return { x: (cw - vw * s) / 2, y: (ch - vh * s) / 2, w: vw * s, h: vh * s };
 }
+const videoRect = () => mediaRect(video.videoWidth, video.videoHeight);
 function drawOverlay() {
   const dpr = window.devicePixelRatio || 1;
   const cw = overlay.clientWidth, ch = overlay.clientHeight;
@@ -438,6 +476,7 @@ function drawOverlay() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, cw, ch);
   const hint = $('#camHint span');
+  if (cam.review) { drawReview(ctx, hint); return; }
   if (!cam.quad) { hint.textContent = 'Point at a document'; return; }
   const r = videoRect();
   const pts = cam.quad.map((p) => [r.x + p.x * r.w, r.y + p.y * r.h]);
@@ -461,38 +500,152 @@ function maybeAutoCapture() {
   if (now - cam.stableSince > 1200 && now - cam.lastShot > 2000) { cam.autoLock = true; capture(); }
 }
 async function capture() {
-  if (cam.busy || !cam.stream) return;
-  const vw = video.videoWidth, vh = video.videoHeight;
-  if (!vw) return;
+  if (cam.busy || !cam.stream || cam.review) return;
+  if (!video.videoWidth) return;
   cam.busy = true;
   cam.lastShot = performance.now();
+  perfStart('Shutter');
   const f = $('#flash');
   f.style.transition = 'none';
   f.style.opacity = '0.7';
   requestAnimationFrame(() => { f.style.transition = ''; f.style.opacity = '0'; });
   navigator.vibrate?.(30);
+  // Auto-capture and Original style save straight away; otherwise the user checks the corners first.
+  const review = settings.reviewCorners !== false && settings.mode !== 'original' && !cam.autoLock;
   try {
-    let blob = null, fromVideo = false;
-    if (cam.imageCapture) {
-      try { blob = await cam.imageCapture.takePhoto(); } catch { blob = null; }
-    }
-    if (!blob) {
-      const c = newCanvas(vw, vh);
-      c.getContext('2d').drawImage(video, 0, 0, vw, vh);
-      blob = await toBlob(c, 'image/jpeg', 0.92);
-      c.width = c.height = 0;
-      fromVideo = true;
-    }
-    const hint = fromVideo && cam.quad ? cam.quad.map((p) => ({ ...p })) : null;
-    const page = await addPhoto(blob, hint);
-    cam.session.push(page.id);
-    const cnt = $('#camCount');
-    cnt.textContent = cam.session.length;
-    cnt.hidden = false;
+    const shot = await grabFrame();
+    const live = shot.fromVideo && cam.quad ? cam.quad.map((p) => ({ ...p })) : null;
+    if (review) { enterReview(shot.blob, live); return; }
+    const blob = await shot.blob;
+    freeze.width = freeze.height = 0;
+    await keepPhoto(blob, { hint: live });
   } catch (e) {
     toast('Capture failed: ' + (e.message || e));
   } finally { cam.busy = false; }
 }
+// Draw the current frame into #camFreeze; the JPEG is encoded in the background.
+async function grabFrame() {
+  if (cam.imageCapture) {
+    try {
+      const b = await cam.imageCapture.takePhoto();
+      const bm = await createImageBitmap(b);
+      freeze.width = bm.width; freeze.height = bm.height;
+      freeze.getContext('2d').drawImage(bm, 0, 0);
+      bm.close();
+      return { blob: Promise.resolve(b), fromVideo: false };
+    } catch { /* fall back to the video frame */ }
+  }
+  freeze.width = video.videoWidth; freeze.height = video.videoHeight;
+  freeze.getContext('2d').drawImage(video, 0, 0);
+  return { blob: toBlob(freeze, 'image/jpeg', 0.92), fromVideo: true };
+}
+async function keepPhoto(blob, opts) {
+  const page = await addPhoto(blob, opts);
+  cam.session.push(page.id);
+  const cnt = $('#camCount');
+  cnt.textContent = cam.session.length;
+  cnt.hidden = false;
+}
+
+// ---------- corner check after a shot: frozen frame + draggable corners ----------
+const freeze = $('#camFreeze'), camLoupe = $('#camLoupe');
+const rv = { blob: null, quad: null, w: 0, h: 0, drag: -1, grab: null, touched: false };
+const INSET = [{ x: 0.08, y: 0.08 }, { x: 0.92, y: 0.08 }, { x: 0.92, y: 0.92 }, { x: 0.08, y: 0.92 }];
+function enterReview(blob, quad) {
+  Object.assign(rv, { blob, quad: quad || INSET.map((p) => ({ ...p })), w: freeze.width, h: freeze.height, drag: -1, touched: false });
+  cam.review = true;
+  clearTimeout(cam.timer);
+  video.pause();
+  $('#camera').classList.add('review');
+  freeze.hidden = false;
+  layoutFreeze();
+  drawOverlay();
+  perfEnd('Shutter');
+  // After the frame is on screen, refine the corners on the full-resolution still
+  // (sharper and steadier than the live preview), unless the user already moved them.
+  requestAnimationFrame(() => setTimeout(() => {
+    if (!cam.review || rv.touched || rv.blob !== blob) return;
+    const q = detectOn(freeze, rv.w, rv.h);
+    if (q) { rv.quad = q; drawOverlay(); }
+  }, 0));
+}
+function exitReview() {
+  if (!cam.review) return;
+  cam.review = false;
+  rv.blob = null;
+  $('#camera').classList.remove('review');
+  freeze.hidden = true;
+  freeze.width = freeze.height = 0;
+  camLoupe.hidden = true;
+  if (cam.stream && state.view === 'camera') { video.play().catch(() => {}); loop(); }
+}
+function keepReview() {
+  if (!cam.review) return;
+  perfStart('Keep');
+  const blob = rv.blob, quad = rv.quad.map((p) => ({ ...p }));
+  exitReview();
+  perfEnd('Keep');
+  blob.then((b) => keepPhoto(b, { quad })).catch((e) => toast('Capture failed: ' + (e.message || e)));
+}
+function layoutFreeze() {
+  const r = mediaRect(rv.w, rv.h);
+  Object.assign(freeze.style, { left: r.x + 'px', top: r.y + 'px', width: r.w + 'px', height: r.h + 'px' });
+}
+function drawReview(ctx, hint) {
+  hint.textContent = 'Drag the corners to the edges of the page';
+  const r = mediaRect(rv.w, rv.h);
+  const pts = rv.quad.map((p) => [r.x + p.x * r.w, r.y + p.y * r.h]);
+  ctx.beginPath();
+  ctx.rect(r.x, r.y, r.w, r.h);
+  pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fill('evenodd');
+  ctx.beginPath();
+  pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+  ctx.closePath();
+  ctx.lineWidth = 2.5;
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = '#4f8cff';
+  ctx.stroke();
+  pts.forEach(([x, y], i) => {
+    ctx.beginPath();
+    ctx.arc(x, y, rv.drag === i ? 15 : 12, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(79,140,255,0.35)';
+    ctx.fill();
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = '#fff';
+    ctx.stroke();
+  });
+}
+overlay.addEventListener('pointerdown', (e) => {
+  if (!cam.review) return;
+  const r = mediaRect(rv.w, rv.h), b = overlay.getBoundingClientRect();
+  const px = e.clientX - b.left - r.x, py = e.clientY - b.top - r.y;
+  let best = -1, bd = 60;
+  rv.quad.forEach((p, i) => { const d = Math.hypot(p.x * r.w - px, p.y * r.h - py); if (d < bd) { bd = d; best = i; } });
+  if (best < 0) return;
+  rv.drag = best;
+  rv.touched = true;
+  rv.grab = { dx: rv.quad[best].x * r.w - px, dy: rv.quad[best].y * r.h - py };
+  overlay.setPointerCapture(e.pointerId);
+  moveReviewCorner(e);
+  e.preventDefault();
+});
+overlay.addEventListener('pointermove', (e) => { if (cam.review && rv.drag >= 0) moveReviewCorner(e); });
+const endReviewDrag = () => { if (rv.drag < 0) return; rv.drag = -1; camLoupe.hidden = true; drawOverlay(); };
+overlay.addEventListener('pointerup', endReviewDrag);
+overlay.addEventListener('pointercancel', endReviewDrag);
+function moveReviewCorner(e) {
+  const r = mediaRect(rv.w, rv.h), b = overlay.getBoundingClientRect();
+  const x = Math.min(1, Math.max(0, (e.clientX - b.left - r.x + rv.grab.dx) / r.w));
+  const y = Math.min(1, Math.max(0, (e.clientY - b.top - r.y + rv.grab.dy) / r.h));
+  rv.quad[rv.drag] = { x, y };
+  drawOverlay();
+  paintLoupe(camLoupe, freeze, x, y, r.w, rv.w, rv.h, overlay.clientWidth);
+}
+window.addEventListener('resize', () => { if (cam.review) { layoutFreeze(); drawOverlay(); } });
+
 function updateCamThumb(page) {
   if (!cam.session.includes(page.id) || !page.thumb) return;
   const img = $('#camThumbImg');
@@ -510,7 +663,7 @@ function updateCamButtons() {
 const ed = { page: null, quad: null, mode: 'scan', rotation: 0, url: null, orig: null, out: null, cache: null, drag: -1, previewOn: false, previewUrl: null };
 const edImg = $('#edImg'), edSvg = $('#edSvg'), stage = $('#stage'), loupe = $('#loupe');
 
-async function openEditor(id) {
+async function openEditor(id, replace) {
   const page = state.pages.find((p) => p.id === id);
   if (!page) return;
   if (page.error) {
@@ -531,7 +684,7 @@ async function openEditor(id) {
   // Show the editor immediately; the small preview image fills in a moment later.
   edImg.removeAttribute('src');
   edSvg.innerHTML = '';
-  openView('editor');
+  openView('editor', replace);
   updateEditorUI();
   const pending = prevCache.get(id) || getPreview(page);
   prevCache.delete(id);
@@ -543,6 +696,7 @@ async function openEditor(id) {
   await edImg.decode().catch(() => {});
   if (ed.page !== page) return;
   layoutEditor();
+  perfEnd('Editor');
   db.get('blobs', id + '/out').then((b) => { if (ed.page === page) ed.out = b; });
 }
 function closeEditor() {
@@ -590,6 +744,8 @@ function editKey() { return JSON.stringify([ed.mode, ed.rotation, ed.mode === 'o
 async function editorRender() {
   const key = editKey();
   if (ed.cache?.key === key) return ed.cache.result;
+  const p = ed.page;
+  if (ed.out && !p.rendering && key === JSON.stringify([p.mode, p.rotation || 0, p.mode === 'original' ? null : p.quad || FULL])) return { out: ed.out };
   $('#edBusy').hidden = false;
   try {
     ed.orig ||= await db.get('blobs', ed.page.id + '/orig');
@@ -637,18 +793,21 @@ function moveCorner(e) {
   drawLoupe(x, y, r);
 }
 function drawLoupe(nx, ny, r) {
+  paintLoupe(loupe, edImg, nx, ny, r.w, edImg.naturalWidth, edImg.naturalHeight, stage.clientWidth);
+}
+// Magnified circle around a corner while it is dragged (on the side away from the finger).
+function paintLoupe(cv, src, nx, ny, dispW, iw, ih, boxW) {
   const dpr = window.devicePixelRatio || 1, size = 120;
-  if (loupe.width !== size * dpr) { loupe.width = loupe.height = size * dpr; }
-  loupe.hidden = false;
-  loupe.style.left = nx < 0.5 ? `${stage.clientWidth - size - 8}px` : '8px';
-  const ctx = loupe.getContext('2d');
-  const iw = edImg.naturalWidth, ih = edImg.naturalHeight;
-  const zoom = 3 * (r.w / iw); // css px per image px
+  if (cv.width !== size * dpr) { cv.width = cv.height = size * dpr; }
+  cv.hidden = false;
+  cv.style.left = nx < 0.5 ? `${boxW - size - 8}px` : '8px';
+  const ctx = cv.getContext('2d');
+  const zoom = 3 * (dispW / iw); // css px per image px
   const span = size / zoom;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, size, size);
-  ctx.drawImage(edImg, nx * iw - span / 2, ny * ih - span / 2, span, span, 0, 0, size, size);
+  ctx.drawImage(src, nx * iw - span / 2, ny * ih - span / 2, span, span, 0, 0, size, size);
   ctx.strokeStyle = '#4f8cff';
   ctx.lineWidth = 1.5;
   ctx.beginPath();
@@ -814,12 +973,12 @@ function setViewerKind(kind) {
   $('#viewer').classList.remove('bare');
   $('.vw-hint').textContent = kind === 'pdf' ? 'Pinch or double-tap to zoom · swipe for next page' : 'Pinch or double-tap to zoom · swipe for next';
 }
-async function openViewer(id) {
+async function openViewer(id, replace) {
   const i = viewablePages().findIndex((p) => p.id === id);
   if (i < 0) return;
   setViewerKind('photos');
   vw.doc = vw.docBlob = vw.pdfItems = null;
-  openView('viewer');
+  openView('viewer', replace);
   await showViewerPage(i);
   prefetchEditor(id);
 }
@@ -873,6 +1032,7 @@ async function showViewerPage(i, refresh) {
   if (vw.url) URL.revokeObjectURL(vw.url);
   vw.url = url; vw.blob = blob;
   vwImg.src = url;
+  perfEnd('Viewer'); perfEnd('PDF');
 }
 function applyViewer(anim) {
   vwImg.classList.toggle('anim', !!anim);
@@ -1136,6 +1296,7 @@ async function openSettings() {
   $('#setTheme').value = settings.theme;
   $('#setMode').value = settings.mode;
   $('#setAuto').checked = settings.autoCapture;
+  $('#setReview').checked = settings.reviewCorners !== false;
   $('#setSize').value = settings.pageSize;
   $('#setQ').value = settings.quality;
   $('#setQv').textContent = Math.round(settings.quality * 100) + '%';
@@ -1156,6 +1317,7 @@ function readSettings() {
   settings.theme = $('#setTheme').value;
   settings.mode = $('#setMode').value;
   settings.autoCapture = $('#setAuto').checked;
+  settings.reviewCorners = $('#setReview').checked;
   settings.pageSize = $('#setSize').value;
   settings.quality = +$('#setQ').value;
   settings.folderOriginals = $('#setOrig').checked;
@@ -1166,7 +1328,7 @@ function readSettings() {
 // ---------- wire up ----------
 function bind() {
   document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => { state.tab = t.dataset.tab; renderHome(); }));
-  $('#btnScan').addEventListener('click', () => openView('camera'));
+  $('#btnScan').addEventListener('click', (e) => { perfStart('Camera', e.timeStamp); openView('camera'); });
   $('#btnImport').addEventListener('click', () => $('#fileInput').click());
   $('#fileInput').addEventListener('change', async (e) => {
     const files = [...e.target.files];
@@ -1189,17 +1351,21 @@ function bind() {
     await removePages(state.selected.slice());
     setSelecting(false);
   });
+  $('#grid').addEventListener('pointerdown', (e) => {
+    const t = e.target.closest('.tile');
+    if (t && !state.selecting) prefetchEditor(t.dataset.id);
+  });
   $('#grid').addEventListener('click', (e) => {
     const t = e.target.closest('.tile');
     if (!t) return;
+    perfStart('Editor', e.timeStamp);
     const id = t.dataset.id;
     if (state.selecting) {
       const i = state.selected.indexOf(id);
       if (i >= 0) state.selected.splice(i, 1); else state.selected.push(id);
       renderHome();
     } else {
-      const p = state.pages.find((x) => x.id === id);
-      (p && !p.pending && !p.error ? openViewer(id) : openEditor(id)).catch((err) => toast(err.message));
+      openEditor(id).catch((err) => toast(err.message));
     }
   });
   $('#docs').addEventListener('click', (e) => {
@@ -1208,7 +1374,7 @@ function bind() {
     const doc = li && state.docs.find((d) => d.id === li.dataset.id);
     if (!doc) return;
     if (b.classList.contains('more')) openDocMenu(doc, b).catch((err) => toast(err.message));
-    else openDoc(doc).catch((err) => toast(err.message));
+    else { perfStart('PDF', e.timeStamp); openDoc(doc).catch((err) => toast(err.message)); }
   });
   $('#docMenu').addEventListener('click', (e) => {
     const b = e.target.closest('button[data-a]');
@@ -1220,6 +1386,9 @@ function bind() {
   $('#camDone').addEventListener('click', closeView);
   $('#camThumb').addEventListener('click', closeView);
   $('#camShutter').addEventListener('click', capture);
+  $('#camRetake').addEventListener('click', exitReview);
+  $('#camKeep').addEventListener('click', keepReview);
+  $('#camWhole').addEventListener('click', () => { rv.quad = FULL.map((p) => ({ ...p })); rv.touched = true; drawOverlay(); });
   $('#camMode').addEventListener('click', () => {
     const order = ['scan', 'color', 'original'];
     settings.mode = order[(order.indexOf(settings.mode) + 1) % 3];
@@ -1257,18 +1426,27 @@ function bind() {
   $('#edFull').addEventListener('click', () => { ed.quad = FULL.map((p) => ({ ...p })); drawEditor(); invalidatePreview(); });
   $('#edRotate').addEventListener('click', () => { ed.rotation = (ed.rotation + 90) % 360; updateEditorUI(); if (!ed.previewOn) { ed.previewOn = true; updateEditorUI(); } invalidatePreview(); });
   $('#edPreview').addEventListener('click', () => { ed.previewOn = !ed.previewOn; updateEditorUI(); invalidatePreview(); });
-  $('#edSave').addEventListener('click', async () => {
+  $('#edSave').addEventListener('click', async () => { if (await saveEdits()) closeView(); });
+  // Full-screen zoomable view of the saved result (any edits are saved first).
+  $('#edView').addEventListener('click', async (e) => {
     const page = ed.page;
-    if (!page) return;
-    const unchanged = page.mode === ed.mode && (page.rotation || 0) === ed.rotation && JSON.stringify(page.quad || FULL) === JSON.stringify(ed.quad);
-    if (unchanged) { closeView(); return; }
-    // Save instantly; the full-resolution image is rebuilt in the background.
-    const ready = ed.cache?.key === editKey() ? ed.cache.result : null;
-    Object.assign(page, { mode: ed.mode, rotation: ed.rotation, quad: ed.quad.map((p) => ({ ...p })), rendering: true });
-    try { await db.put('pages', page); } catch (e) { toast('Could not save: ' + e.message); return; }
-    closeView();
-    rerenderPage(page, ready);
+    if (!page || !(await saveEdits())) return;
+    perfStart('Viewer', e.timeStamp);
+    openViewer(page.id, true).catch((err) => toast(err.message));
   });
+  async function saveEdits() {
+    const page = ed.page;
+    if (!page) return false;
+    const unchanged = page.mode === ed.mode && (page.rotation || 0) === ed.rotation && JSON.stringify(page.quad || FULL) === JSON.stringify(ed.quad);
+    if (unchanged) return true;
+    // Save instantly; the full-resolution image is rebuilt in the background.
+    const cached = ed.cache?.key === editKey() ? ed.cache.result : null;
+    const ready = cached?.thumb ? cached : null;
+    Object.assign(page, { mode: ed.mode, rotation: ed.rotation, quad: ed.quad.map((p) => ({ ...p })), rendering: true });
+    try { await db.put('pages', page); } catch (e) { toast('Could not save: ' + e.message); return false; }
+    rerenderPage(page, ready);
+    return true;
+  }
   $('#edShare').addEventListener('click', async () => {
     const blob = ed.cache?.key === editKey() ? ed.cache.result.out : ed.out;
     if (!blob) { toast('Image not ready yet.'); return; }
@@ -1302,7 +1480,7 @@ function bind() {
 
   // viewer
   $('#vwClose').addEventListener('click', closeView);
-  $('#vwEdit').addEventListener('click', () => { const it = viewerItems()[vw.idx]; if (it) openEditor(it.id).catch((e) => toast(e.message)); });
+  $('#vwEdit').addEventListener('click', (e) => { perfStart('Editor', e.timeStamp); const it = viewerItems()[vw.idx]; if (it) openEditor(it.id, true).catch((err) => toast(err.message)); });
   $('#vwShare').addEventListener('click', () => {
     if (vw.kind === 'pdf') { if (vw.docBlob) saveDoc(vw.doc, vw.docBlob).catch((e) => toast(e.message)); }
     else shareViewerImage().catch((e) => toast(e.message));
@@ -1325,6 +1503,7 @@ async function init() {
     toast('Could not open storage: ' + (e.message || e), 5000);
   }
   renderHome();
+  perfStart('Launch', 0); perfEnd('Launch');
   loadFolder();
   for (const p of state.pages) {
     if (p.pending) enqueue(() => processPage(p)).catch((e) => { p.error = e.message; }).finally(() => updateTile(p));

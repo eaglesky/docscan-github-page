@@ -127,7 +127,15 @@ main{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:0 calc(var(
 #edImg{position:absolute}
 #edSvg{position:absolute;overflow:visible}
 #edPrev{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:var(--bg2)}
-#loupe{position:absolute;width:120px;height:120px;border-radius:50%;border:3px solid #fff;box-shadow:0 2px 10px #000;pointer-events:none;top:8px}
+#camFreeze{position:absolute;background:#000}
+#camera.review #overlay{pointer-events:auto;touch-action:none}
+#camera.review .cam-bottom,#camera.review .cam-top .pill,#camera.review .cam-top .round:not(#camClose){visibility:hidden}
+#camera.review .cam-hint{top:calc(var(--st) + 70px);bottom:auto}
+.cam-review{position:absolute;left:0;right:0;bottom:0;display:none;align-items:center;justify-content:space-between;gap:10px;padding:16px calc(var(--sr) + 18px) calc(var(--sb) + 22px) calc(var(--sl) + 18px);background:linear-gradient(#0000,#000a)}
+#camera.review .cam-review{display:flex}
+.cam-review .keep{background:var(--accent);border-color:var(--accent);font-weight:700;font-size:16px;padding:12px 26px}
+.loupe,#loupe{position:absolute;width:120px;height:120px;border-radius:50%;border:3px solid #fff;box-shadow:0 2px 10px #000;pointer-events:none;top:8px}
+#camLoupe{top:calc(var(--st) + 64px)}
 .busy{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#0007}
 .ed-tools{padding:10px calc(var(--sr) + 12px) calc(var(--sb) + 12px) calc(var(--sl) + 12px);display:flex;flex-direction:column;gap:10px}
 .seg{display:flex;background:var(--panel2);border-radius:12px;padding:3px;border:1px solid var(--line)}
@@ -202,7 +210,9 @@ dialog .help a{color:var(--accent)}
 
 <section id="camera" class="view" hidden>
   <video id="video" playsinline muted autoplay></video>
+  <canvas id="camFreeze" hidden></canvas>
   <canvas id="overlay"></canvas>
+  <canvas id="camLoupe" class="loupe" hidden></canvas>
   <div id="flash"></div>
   <div class="cam-top">
     <button id="camClose" class="round" aria-label="Close camera"><svg class="i" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
@@ -217,6 +227,11 @@ dialog .help a{color:var(--accent)}
     <button id="camThumb" class="cam-thumb" aria-label="Finish"><img id="camThumbImg" alt="" hidden><span id="camCount" hidden></span></button>
     <button id="camShutter" class="shutter" aria-label="Capture"></button>
     <button id="camDone" class="pill strong">Done</button>
+  </div>
+  <div class="cam-review">
+    <button id="camRetake" class="pill">Retake</button>
+    <button id="camWhole" class="pill">Whole photo</button>
+    <button id="camKeep" class="pill keep">Keep</button>
   </div>
 </section>
 
@@ -248,6 +263,7 @@ dialog .help a{color:var(--accent)}
   <div class="ed-tools">
     <div class="seg" id="edModes"><button data-mode="scan">B&amp;W scan</button><button data-mode="color">Color</button><button data-mode="original">Original</button></div>
     <div class="ed-row">
+      <button id="edView">View</button>
       <button id="edPreview">Preview</button>
       <button id="edAuto">Auto-detect</button>
       <button id="edFull">Whole photo</button>
@@ -272,6 +288,7 @@ dialog .help a{color:var(--accent)}
   <label>Appearance<select id="setTheme"><option value="light">Light</option><option value="dark">Dark</option><option value="system">Match system</option></select></label>
   <label>Default capture style<select id="setMode"><option value="scan">B&amp;W scan (black text, white paper)</option><option value="color">Color (cropped)</option><option value="original">Original photo (uncropped)</option></select></label>
   <label class="chk"><input id="setAuto" type="checkbox">Auto-capture when the document is steady</label>
+  <label class="chk"><input id="setReview" type="checkbox">Check the corners after each shot</label>
   <label>Default PDF page size<select id="setSize"><option value="a4">A4</option><option value="letter">US Letter</option><option value="fit">Same as image</option></select></label>
   <label>Image quality: <span id="setQv"></span><input id="setQ" type="range" min="0.5" max="0.95" step="0.05"></label>
   <label>Where photos are saved</label>

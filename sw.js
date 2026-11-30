@@ -1,6 +1,6 @@
 // Offline-first service worker: the whole app is precached and served from cache,
 // so it launches instantly and works with no network. Bump VERSION on each release.
-const VERSION = '45bae0db';
+const VERSION = '9766145a';
 const CACHE = 'docscan-' + VERSION;
 const ASSETS = [
   './',
