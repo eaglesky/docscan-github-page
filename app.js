@@ -1351,20 +1351,48 @@ function bind() {
     await removePages(state.selected.slice());
     setSelecting(false);
   });
+  // Tap a photo to view the finished image; press and hold to edit it.
+  const press = { timer: 0, pre: 0, tile: null, x: 0, y: 0, fired: false };
+  const endPress = () => {
+    clearTimeout(press.timer); clearTimeout(press.pre);
+    press.tile?.classList.remove('press');
+    press.tile = null;
+  };
   $('#grid').addEventListener('pointerdown', (e) => {
     const t = e.target.closest('.tile');
-    if (t && !state.selecting) prefetchEditor(t.dataset.id);
+    press.fired = false;
+    if (!t || state.selecting || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    endPress();
+    Object.assign(press, { tile: t, x: e.clientX, y: e.clientY });
+    t.classList.add('press');
+    press.pre = setTimeout(() => prefetchEditor(t.dataset.id), 200);
+    press.timer = setTimeout(() => {
+      const id = t.dataset.id;
+      endPress();
+      press.fired = true;
+      perfStart('Editor', performance.now());
+      openEditor(id).catch((err) => toast(err.message));
+    }, 450);
   });
+  $('#grid').addEventListener('pointermove', (e) => {
+    if (press.tile && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 10) endPress();
+  });
+  for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) $('#grid').addEventListener(ev, endPress);
+  $('#grid').addEventListener('contextmenu', (e) => { if (e.target.closest('.tile')) e.preventDefault(); });
   $('#grid').addEventListener('click', (e) => {
     const t = e.target.closest('.tile');
     if (!t) return;
-    perfStart('Editor', e.timeStamp);
+    if (press.fired) { press.fired = false; return; } // the long press already opened the editor
     const id = t.dataset.id;
     if (state.selecting) {
       const i = state.selected.indexOf(id);
       if (i >= 0) state.selected.splice(i, 1); else state.selected.push(id);
       renderHome();
+    } else if (viewablePages().some((p) => p.id === id)) {
+      perfStart('Viewer', e.timeStamp);
+      openViewer(id).catch((err) => toast(err.message));
     } else {
+      perfStart('Editor', e.timeStamp); // still processing or failed: only the editor can show it
       openEditor(id).catch((err) => toast(err.message));
     }
   });

@@ -58,6 +58,7 @@ main{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:0 calc(var(
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:10px}
 .tile{position:relative;padding:0;aspect-ratio:3/4;overflow:hidden;border-radius:10px;background:var(--tile);border:2px solid transparent;box-shadow:var(--shadow)}
 .tile img{width:100%;height:100%;object-fit:contain;display:block;background:var(--tile)}
+.tile{transition:transform .15s}.tile.press{transform:scale(.95)}
 .tile.sel{border-color:var(--accent)}
 .tile .badge{position:absolute;left:4px;bottom:4px;font-size:11px;background:#000a;padding:1px 6px;border-radius:6px;color:#ddd}
 .tile .check{position:absolute;right:5px;top:5px;width:26px;height:26px;border-radius:50%;border:2px solid #fff;background:#0006;font-size:13px;font-weight:700;display:flex;align-items:center;justify-content:center}
@@ -189,7 +190,7 @@ dialog .help a{color:var(--accent)}
   <main id="home">
     <button id="folderBanner" class="banner" hidden></button>
     <div id="grid" class="grid"></div>
-    <div id="emptyPages" class="empty" hidden><b>No scans yet</b>Tap the blue button to scan a document, or import photos. Everything is saved on this device.</div>
+    <div id="emptyPages" class="empty" hidden><b>No scans yet</b>Tap the blue button to scan a document, or import photos. Tap a photo to view it; press and hold to edit. Everything is saved on this device.</div>
     <ul id="docs" class="docs" hidden></ul>
     <div id="emptyDocs" class="empty" hidden><b>No PDFs yet</b>Tap <i>Select</i> on the Photos tab, pick pages, then <i>Create PDF</i>.</div>
   </main>
